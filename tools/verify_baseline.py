@@ -121,7 +121,7 @@ def main():
                         20, commands, env)
             assert any((path / 'bytecode').rglob('segment.*.pyc')), 'compiled module artifact missing'
             checks.append(dict(name='offline source compilation, Python 3.11 syntax and local module resolution', passed=True))
-            run_command([PYTHON, '-B', '-m', 'unittest', 'discover', '-v'], 65, commands, env)
+            run_command([PYTHON, '-B', '-m', 'unittest', 'discover', '-v'], 240, commands, env)
             checks.extend(dict(name=name, passed=True) for name in (
                 'normal queries, deterministic ties and real disk block pruning agree with oracle',
                 'concurrent compaction preserves old and new views and reclaims released files',

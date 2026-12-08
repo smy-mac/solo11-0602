@@ -13,7 +13,8 @@ import threading
 import time
 import uuid
 
-from .segment import Corruption, MAX_IDS, MAX_SIZE, Segment, write_segment
+from .segment import (BLOCK_SIZE, TOMBSTONE, Corruption, MAX_IDS, MAX_SIZE,
+                      Segment, box_lower, write_segment)
 
 QUOTA = 256 * 1024**2
 ROOT_SIZE = 65536
@@ -72,7 +73,14 @@ class View:
 
 
 class Store:
-    def __init__(self, root, *, _test_hook=None):
+    def __init__(self, root, *, _test_hook=None, recovery=False, recover=False,
+                 allow_corruption=False, degraded=False):
+        # ``recovery`` (aliases ``recover``/``allow_corruption``/``degraded``)
+        # explicitly opts into degraded startup: committed revision directories
+        # and the manifest stay authoritative, while unreadable vector blocks
+        # are quarantined instead of rejecting the whole directory.  Queries
+        # that cannot prove an exact complete result fail with ``unavailable``.
+        self.recovery = bool(recovery or recover or allow_corruption or degraded)
         self.root = Path(root)
         self.root.mkdir(exist_ok=True)
         self.fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
@@ -155,7 +163,8 @@ class Store:
                 if (not FINAL.fullmatch(name) or name not in entries or name in referenced
                         or not integer(level, 0, 2) or not re.fullmatch('[0-9a-f]{64}', checksum)):
                     raise ValueError('manifest segment entry')
-                segment = Segment(self.root / name, level, doc['upper'], checksum)
+                segment = Segment(self.root / name, level, doc['upper'], checksum,
+                                  recovery=self.recovery)
                 segments.append(segment)
                 referenced.add(name)
                 ids.update(row[0] for row in segment.rows())
@@ -191,13 +200,13 @@ class Store:
         tmp = path.with_suffix('.bin.tmp')
         try:
             digest = write_segment(tmp, rows)
-        except StoreError:
+        except BaseException:
             tmp.unlink(missing_ok=True)
             os.fsync(self.fd)
             raise
         os.replace(tmp, path)
         os.fsync(self.fd)
-        return Segment(path, level, upper, digest)
+        return Segment(path, level, upper, digest, recovery=self.recovery)
 
     @contextmanager
     def _request_lock(self, deadline=None):
@@ -290,7 +299,10 @@ class Store:
             view = self.current if token is None else self.views[token][0]
             self.readers[view] = self.readers.get(view, 0) + 1
         try:
-            result = self._search(view, query, k, deadline)
+            if self._view_is_degraded(view):
+                result = self._search_recovery(view, query, k, deadline)
+            else:
+                result = self._search(view, query, k, deadline)
             with self._request_lock(deadline):
                 self._check()
                 if time.monotonic() >= deadline:
@@ -350,6 +362,89 @@ class Store:
                     neighbors=[dict(id=-key, revision=rev, distance=-dist)
                                for dist, key, rev in sorted(best, reverse=True)])
 
+    @staticmethod
+    def _view_is_degraded(view):
+        return any(any(state == 'damaged' for state in segment.block_status)
+                   for segment in view.segments)
+
+    def _search_recovery(self, view, query, k, deadline):
+        """Exact kNN over a view with quarantined blocks.
+
+        Revision relationships come from the trusted revision directories and
+        determine the winning revision per ID.  Only verified blocks contribute
+        exact vectors.  Any still-winning live row whose payload block is
+        damaged is an unresolved candidate: if its box lower bound can reach
+        the kth result (or fewer than k exact winners exist), the complete
+        exact answer cannot be established and ``unavailable`` is raised.
+        """
+        winners = {}
+        for segment in view.segments:
+            for object_id, revision, pos in segment.rows():
+                incumbent = winners.get(object_id)
+                if incumbent is None or revision > incumbent[0]:
+                    winners[object_id] = (revision, segment, pos)
+
+        pending = []
+        for index, segment in enumerate(view.segments):
+            if time.monotonic() >= deadline:
+                raise StoreError('timeout', 'query deadline exceeded')
+            for block_index, box in enumerate(segment.blocks):
+                bound = box_lower(box, query)
+                if segment.block_is_ok(block_index):
+                    pending.append((bound, index, block_index))
+        pending.sort()
+        best = []
+        visited = skipped = distances = 0
+        with ExitStack() as stack:
+            files = {}
+            for bound, index, block_index in pending:
+                if time.monotonic() >= deadline:
+                    raise StoreError('timeout', 'query deadline exceeded')
+                if len(best) == k and bound > -best[0][0]:
+                    skipped = len(pending) - visited
+                    break
+                segment = view.segments[index]
+                if index not in files:
+                    files[index] = stack.enter_context(segment.path.open('rb'))
+                visited += 1
+                for key, *coords in segment.read_block(files[index], segment.blocks[block_index]):
+                    revision, _ = segment.lookup(key)
+                    if any(other.lookup(key)[0] > revision for other in view.segments if other is not segment):
+                        continue
+                    distances += 1
+                    distance = sum((a - b)**2 for a, b in zip(query, coords))
+                    candidate = (-distance, -key, revision)
+                    if len(best) < k:
+                        heapq.heappush(best, candidate)
+                    elif candidate > best[0]:
+                        heapq.heapreplace(best, candidate)
+
+        unresolved = []
+        for object_id, (revision, segment, pos) in winners.items():
+            if pos == TOMBSTONE:
+                continue
+            block_index = pos // BLOCK_SIZE
+            if not segment.block_is_ok(block_index):
+                if block_index < len(segment.blocks):
+                    bound = box_lower(segment.blocks[block_index], query)
+                else:
+                    bound = 0  # bounds unavailable: any distance is possible
+                unresolved.append((bound, object_id, revision))
+        if unresolved:
+            if len(best) < k:
+                raise StoreError('unavailable',
+                                 'damaged blocks may contain required neighbors')
+            worst_distance = -best[0][0]
+            if any(bound <= worst_distance for bound, _, _ in unresolved):
+                raise StoreError('unavailable',
+                                 'complete exact result cannot be determined from damaged blocks')
+        if time.monotonic() >= deadline:
+            raise StoreError('timeout', 'query deadline exceeded')
+        return dict(**self._view_info(view), visited_blocks=visited, skipped_blocks=skipped,
+                    distance_calculations=distances,
+                    neighbors=[dict(id=-key, revision=rev, distance=-dist)
+                               for dist, key, rev in sorted(best, reverse=True)])
+
     def _protected(self):
         protected = set(self.job_inputs)
         for view in itertools.chain(self.readers, (view for view, _ in self.views.values())):
@@ -399,7 +494,11 @@ class Store:
             self._check()
             if job is not None and (not integer(job, 1, UINT64) or job not in self.jobs):
                 raise StoreError('invalid', 'unknown job')
+            damaged_blocks = sum(len(segment.damaged_blocks) for segment in self.current.segments)
+            degraded_segments = sum(1 for segment in self.current.segments if segment.damaged_blocks)
             return dict(**self._view_info(self.current),
+                        recovery=self.recovery, damaged_blocks=damaged_blocks,
+                        degraded_segments=degraded_segments,
                         levels=[sum(s.level == i for s in self.current.segments) for i in range(3)],
                         active=bool(self.job_inputs), queued=self.queue is not None,
                         job=self.jobs[job].copy() if job is not None else None,
@@ -485,7 +584,23 @@ class Store:
                                 os.fsync(self.fd)
                             except OSError:
                                 self.failed = True
-            except (OSError, Corruption):
+            except Corruption as exc:
+                with self.condition:
+                    if self.recovery and not self.failed:
+                        # A still-unrepaired damaged revision is a merge input.
+                        # Keep the authoritative root and the degraded service up;
+                        # the operator must rewrite/delete the affected objects
+                        # before a repair compaction can publish.
+                        state = 'unavailable'
+                        if candidate is not None:
+                            try:
+                                candidate.path.unlink()
+                                os.fsync(self.fd)
+                            except OSError:
+                                self.failed = True
+                    else:
+                        self.failed = True
+            except (OSError):
                 with self.condition:
                     self.failed = True
             finally:

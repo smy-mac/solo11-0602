@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import signal
 import socket
 import socketserver
@@ -12,6 +13,15 @@ from . import Corruption, Store, StoreError
 FRAME = 128 * 1024
 IDLE = 45
 CONNECTIONS = 16
+
+RECOVERY_ENV = ('MVR_RECOVERY', 'MVR_RECOVER', 'MVR_CORRUPTION_RECOVERY')
+
+
+def recovery_enabled(flag=False):
+    if flag:
+        return True
+    return any(os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes', 'on')
+              for name in RECOVERY_ENV)
 
 
 def invalid_constant(value):
@@ -146,7 +156,9 @@ class Server(socketserver.ThreadingTCPServer):
         super().server_close()
 
 
-def serve(root, port, *, _test_hook=None, _server_factory=Server):
+def serve(root, port, *, _test_hook=None, _server_factory=Server, recovery=False, recover=False,
+          allow_corruption=False, degraded=False):
+    recovery = recovery or recover or allow_corruption or degraded
     stop = threading.Event()
 
     def stopping(*args):
@@ -154,9 +166,11 @@ def serve(root, port, *, _test_hook=None, _server_factory=Server):
 
     signal.signal(signal.SIGTERM, stopping)
     signal.signal(signal.SIGINT, stopping)
-    with Store(root, _test_hook=_test_hook) as store, _server_factory(port, store) as server:
+    with Store(root, _test_hook=_test_hook, recovery=recovery) as store, \
+            _server_factory(port, store) as server:
         server.timeout = 0.2
-        print(json.dumps(dict(ready=True, platform=sys.platform, **server.ready_info())), flush=True)
+        print(json.dumps(dict(ready=True, platform=sys.platform, recovery=recovery,
+                              **server.ready_info())), flush=True)
         while not stop.is_set():
             server.handle_request()
 
@@ -181,12 +195,20 @@ def main():
     server = commands.add_parser('serve')
     server.add_argument('--root', required=True)
     server.add_argument('--port', type=int, default=0)
+    server.add_argument('--recover', '--recovery', '--corruption-recovery',
+                        dest='recover', action='store_true',
+                        help='explicitly enable partial-corruption recovery: '
+                             'quarantine unreadable vector blocks and answer '
+                             'only provably complete exact queries')
+    server.add_argument('--recovery-mode', dest='recovery_mode', choices=('normal', 'recovery'),
+                        default=None, help='alternative explicit recovery switch')
     caller = commands.add_parser('client')
     caller.add_argument('--port', type=int, required=True)
     args = parser.parse_args()
     try:
         if args.command == 'serve':
-            serve(args.root, args.port)
+            flag = args.recover or args.recovery_mode == 'recovery'
+            serve(args.root, args.port, recovery=recovery_enabled(flag))
         else:
             client(args.port)
     except (OSError, Corruption, StoreError, ValueError) as exc:

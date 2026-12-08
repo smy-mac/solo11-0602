@@ -18,6 +18,12 @@ class Corruption(Exception):
     pass
 
 
+def box_lower(box, query):
+    """Squared Euclidean lower bound of a block's bounding box for ``query``."""
+    return sum(max(a - x, x - b, 0) ** 2
+               for x, a, b in zip(query, box[2:18], box[18:34]))
+
+
 def write_segment(path, rows):
     """Consume an ID-ordered stream; buffer only the bounded output run for spatial sort."""
     directory, vectors = [], []
@@ -54,21 +60,40 @@ def write_segment(path, rows):
 
 
 class Segment:
-    def __init__(self, path, level, upper, expected):
+    def __init__(self, path, level, upper, expected, *, recovery=False):
         self.path, self.level, self.digest = path, level, expected
+        self.recovery = recovery
+        # Per-block verdict: 'ok' means the payload checksum and every semantic
+        # cross-check passed; 'damaged' means the block's vectors cannot be
+        # trusted and must never be presented as exact data.
+        self.block_status = ()
+        self.damage = {}
+        self.whole_digest_ok = False
         with path.open('rb') as file:
             self.size = os.fstat(file.fileno()).st_size
-            if not HEADER.size + 32 <= self.size <= MAX_SIZE:
+            if self.size < HEADER.size or self.size > MAX_SIZE:
                 raise Corruption(f'invalid segment size: {path.name}')
-            magic, version, rows, live, blocks, dlen, blen, vlen = HEADER.unpack(file.read(HEADER.size))
-            if (magic != MAGIC or version != 1 or not 1 <= rows <= MAX_IDS or live > rows
-                    or blocks != (live + 31) // 32 or dlen != rows * ENTRY.size
-                    or blen != blocks * BOX.size or vlen != live * VECTOR.size
-                    or HEADER.size + dlen + blen + vlen + 32 != self.size):
+            header = file.read(HEADER.size)
+            if len(header) != HEADER.size:
+                raise Corruption(f'truncated segment header: {path.name}')
+            magic, version, rows, live, blocks, dlen, blen, vlen = HEADER.unpack(header)
+            consistent = (magic == MAGIC and version == 1 and 1 <= rows <= MAX_IDS and live <= rows
+                    and blocks == (live + 31) // 32 and dlen == rows * ENTRY.size
+                    and blen == blocks * BOX.size and vlen == live * VECTOR.size)
+            expected_size = HEADER.size + dlen + blen + vlen + 32
+            # The header and its section lengths describe the revision directory,
+            # which is the trusted commit relationship; those checks are fatal
+            # even in recovery.  A wrong total size only means payload/tail
+            # bytes were lost and is downgraded to per-block damage.
+            if not consistent or (not recovery and expected_size != self.size) or (
+                    recovery and self.size < HEADER.size + dlen + blen):
                 raise Corruption(f'invalid segment header: {path.name}')
             self.offset = HEADER.size + dlen + blen
             ids = [None] * live
-            self.directory = file.read(dlen)
+            directory_data = file.read(dlen)
+            if len(directory_data) != dlen:
+                raise Corruption(f'truncated revision directory: {path.name}')
+            self.directory = directory_data
             previous = -1
             revisions = set()
             for object_id, revision, pos in ENTRY.iter_unpack(self.directory):
@@ -82,34 +107,72 @@ class Segment:
                         raise Corruption('invalid vector position')
                     ids[pos] = object_id
             self.max_revision = max(revisions)
-            self.blocks = tuple(BOX.iter_unpack(file.read(blen)))
-            previous_vector = None
-            for index, box in enumerate(self.blocks):
-                start, count = box[:2]
-                if start != index * BLOCK_SIZE or count != min(BLOCK_SIZE, live - start):
-                    raise Corruption('invalid block extent')
-                vectors = self.read_block(file, box)
-                if any(row[0] != ids[start + i] for i, row in enumerate(vectors)):
-                    raise Corruption('vector and directory disagree')
-                for object_id, *coords in vectors:
-                    key = tuple(coords), object_id
-                    if previous_vector is not None and key <= previous_vector:
-                        raise Corruption('vector payload is out of spatial order')
-                    previous_vector = key
-                columns = list(zip(*(row[1:] for row in vectors)))
-                if tuple(map(min, columns)) != box[2:18] or tuple(map(max, columns)) != box[18:34]:
-                    raise Corruption('block bounds disagree with vectors')
+            boxes_data = file.read(blen)
+            if len(boxes_data) != blen:
+                if not recovery:
+                    raise Corruption('truncated bounds directory')
+                # Revision relationships are still credible; without bounds every
+                # block is treated as damaged with an uninformative lower bound.
+                self.blocks = ()
+                self.block_status = tuple('damaged' for _ in range(blocks))
+                self.damage = {index: 'bounds section truncated' for index in range(blocks)}
+            else:
+                self.blocks = tuple(BOX.iter_unpack(boxes_data))
+                status = []
+                chain_key = None
+                for index, box in enumerate(self.blocks):
+                    start, count = box[:2]
+                    try:
+                        if start != index * BLOCK_SIZE or count != min(BLOCK_SIZE, live - start):
+                            raise Corruption('invalid block extent')
+                        vectors = self.read_block(file, box)
+                        if any(row[0] != ids[start + i] for i, row in enumerate(vectors)):
+                            raise Corruption('vector and directory disagree')
+                        local_previous = None
+                        for object_id, *coords in vectors:
+                            key = tuple(coords), object_id
+                            if local_previous is not None and key <= local_previous:
+                                raise Corruption('vector payload is out of spatial order')
+                            local_previous = key
+                        if vectors:
+                            first_key = (tuple(vectors[0][1:]), vectors[0][0])
+                            if chain_key is not None and first_key <= chain_key:
+                                raise Corruption('vector payload is out of spatial order')
+                        columns = list(zip(*(row[1:] for row in vectors)))
+                        if tuple(map(min, columns)) != box[2:18] or tuple(map(max, columns)) != box[18:34]:
+                            raise Corruption('block bounds disagree with vectors')
+                        status.append('ok')
+                        if vectors:
+                            chain_key = (tuple(vectors[-1][1:]), vectors[-1][0])
+                    except Corruption as exc:
+                        if not recovery:
+                            raise
+                        status.append('damaged')
+                        self.damage[index] = str(exc)
+                self.block_status = tuple(status)
             file.seek(0)
             digest = hashlib.sha256()
             remaining = self.size - 32
-            while remaining:
+            digest_complete = True
+            while remaining > 0:
                 data = file.read(min(65536, remaining))
                 if not data:
-                    raise Corruption('truncated segment')
+                    digest_complete = False
+                    break
                 digest.update(data)
                 remaining -= len(data)
-            if file.read(32) != digest.digest() or digest.hexdigest() != expected:
+            tail = file.read(32)
+            whole_ok = digest_complete and len(tail) == 32 and tail == digest.digest()
+            self.whole_digest_ok = whole_ok
+            if not recovery and (not whole_ok or digest.hexdigest() != expected):
                 raise Corruption('segment checksum mismatch')
+
+    @property
+    def damaged_blocks(self):
+        return tuple(index for index, state in enumerate(self.block_status) if state == 'damaged')
+
+    def block_is_ok(self, index):
+        return index < len(self.block_status) and self.block_status[index] == 'ok'
 
     def rows(self):
         return ENTRY.iter_unpack(self.directory)

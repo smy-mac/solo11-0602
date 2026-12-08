@@ -18,7 +18,8 @@ BROKERS = {}
 
 
 class Service:
-    def __init__(self, root, *, instrument=None):
+    def __init__(self, root, *, instrument=None, recovery=False, recover=False):
+        recovery = recovery or recover
         paired = os.environ.get('MVR_VERIFY_TRANSPORT') == 'socketpair'
         source, target = socket.socketpair(type=socket.SOCK_DGRAM) if paired else (None, None)
         self.command = COMMAND if instrument is None and not paired else [
@@ -30,6 +31,8 @@ class Service:
             descriptors = (target.fileno(),)
             self.command = [*self.command, '--broker-fd', str(descriptors[0])]
         self.command = [*self.command, '--root', str(root), '--port', '0']
+        if recovery:
+            self.command.append('--recover')
         self.stderr = root.parent / f'{root.name}-{time.monotonic_ns()}.stderr'
         self.stdout = self.stderr.with_suffix('.stdout')
         try:

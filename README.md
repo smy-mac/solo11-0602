@@ -66,6 +66,23 @@ python3 -B -m metric_vector_runs serve --root "$work/data" --port 0
 
 `manifest` 是唯一提交根，由十六进制 SHA-256、一字节换行和 UTF-8 JSON 构成。JSON 含 `version`、`generation`、`upper` 及 `[文件名, 层, SHA-256]` 列表。先同步段临时文件，替换到唯一终名并同步目录。再同步 `manifest.tmp`，原子替换 `manifest` 并同步目录，最后更新内存视图和确认写入。重启先验证根及所有引用，再删除未引用的受管文件。根缺失的非空目录、发生损坏的根或被引用段会保留现场并拒绝就绪。发布或同步出错会停止当前实例的读写，正常重启重新判定权威根。
 
+## 局部损坏恢复（显式启用）
+
+默认行为不变：只要任一已提交段的块校验、整文件校验或清单校验失败，`serve` 就拒绝打开并保留现场。需要在局部向量载荷损坏后继续服务完好区域时，显式启用恢复模式：
+
+```bash
+python3 -B -m metric_vector_runs serve --root "$work/data" --port 0 --recover
+# 等价拼写：--recovery、--corruption-recovery；或环境变量 MVR_RECOVERY=1
+```
+
+嵌入式 API 对应 `Store(path, recovery=True)`（也接受 `recover=True`）与 `metric_vector_runs.serve(..., recovery=True)`。健康目录在数据完好时加该标志也会直接打开，查询、写入和压实行为与普通模式完全一致；`status` 响应新增 `recovery`、`damaged_blocks`、`degraded_segments` 三个只读字段。
+
+恢复模式的可信边界是提交根与修订关系：`manifest` 自身校验、字段与 `generation/upper` 一致性必须通过；每个被引用段的头、长度计数和修订目录（ID 严格递增、修订范围与唯一性、载荷位置）必须结构合法。这些部分不可信时，恢复启动同样拒绝并保留现场。向量载荷按块判定：块 SHA-256 或块内语义交叉校验失败的块被隔离为 `damaged`，其中坐标不再作为精确数据使用；段尾整文件摘要与清单记录摘要不符不再导致整目录拒绝。
+
+查询协议与排序约定不变。恢复模式下 `knn` 只对校验通过的块计算精确候选，修订胜负仍由各段修订目录按最高修订判定（等距按 ID 升序）。对视图中仍由受损块承载的活修订，用其包围盒距离下界判断它是否可能进入前 `k`：只要存在这样的未决候选可能触及第 `k` 名（或精确胜者不足 `k` 个），答复即为 `{"ok": false, "error": "unavailable", ...}`；能够证明完整精确结果时返回与普通模式相同的 `neighbors`（含 `id`、`revision`、`distance`）和计数。固定视图按固定的 `generation/upper` 与它自己的段集合判定，不受后续写入或压实影响。
+
+修复流程完全复用原有协议：恢复启动后，操作员用 `apply` 按正常修订号补写或删除受损对象；随后 `compact` 归并。压实只在所有胜出修订均可读时才能发布；若选中的输入仍含未被新写入覆盖的受损胜出修订，手动作业终态为 `unavailable`，权威清单保持不变——受损修订对查询的影响继续存在（相关查询仍返回 `unavailable`），且归并严格按修订号取最新，较旧向量不会重新出现。全部受损对象补录完成后，压实产出全新的健康段，旧段进入退役集合；释放仍固定旧视图的 `pin` 后，仅被该视图占用的受损旧段会被回收（`status` 的 `reclaimed_bytes` 增长）。此后不带 `--recover` 的普通 `serve` 即可读到完整新状态。
+
 ## 资源边界
 
 每目录最多 32,768 个已登记 ID、128 个当前段、256 MiB 受管文件。墓碑计入 ID 上限。启动检查最多 1,024 个目录项。磁盘限额覆盖固定的旧段和构建产物，写入预留一次压实及临时清单的额度。容量不足返回 `capacity`。
@@ -76,8 +93,12 @@ python3 -B -m metric_vector_runs serve --root "$work/data" --port 0
 
 ```bash
 python3 -B -m unittest discover -v
+python3 -B -m unittest tests.test_recovery -v
 python3 -B tools/verify_baseline.py
+python3 -B tools/verify_recovery.py
 ```
+
+`tests/test_recovery.py` 覆盖 64 条确定性向量的局部载荷损坏验收（普通启动拒绝、`--recover` 后 ID 0/修订 1/距离 0 与受损区域 `unavailable`）、单 ID 损坏的允许契约、清单与修订目录受损仍拒绝并保留现场、暂停压实窗口内的固定/当前视图在线进展（修订 65–97、ID 41/74/1000001、ID 64/97、答复先于解除暂停）、固定视图释放后受损段回收、压实前后两个 SIGKILL 中断的恢复路径（修订 97 保留、98 连续推进、压实重启读回）以及部分补录时压实不得丢失受损修订。`tools/verify_recovery.py` 是同一套场景的独立在线演练：独立目录下一次预热加三次正式运行（最多三条客户端连接），并输出 `systems-recovery-v1` JSON 报告。
 
 基线编译源码，执行独立 oracle、并发、损坏和实际 `SIGKILL` 恢复测试，再以种子 `91703` 执行一轮预热、三轮正式负载。每轮启动新服务，预置 2,048 个向量，用三个独立客户端进程完成 96 个耐久批次和 192 个查询。混合阶段的看门狗为 90 秒。报告最后一行包含 `systems-baseline-v1`、完整测试 stdout/stderr、原始样本、压实进度、规范化输入的 SHA-256 和可解压输入。吞吐量以批次每秒计，尾延迟为最近秩 p95。峰值 RSS 对正式服务 PID 一对一调用 `wait4`，取生命周期高水位最大值，Linux 以 KiB 计，Darwin 从字节换算。
 

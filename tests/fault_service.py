@@ -1,6 +1,7 @@
 """Private process fixture. Production CLI has no fault controls."""
 import argparse
 import array
+import os
 import socket
 import socketserver
 from pathlib import Path
@@ -16,8 +17,11 @@ def main():
     parser.add_argument('--broker-fd', type=int)
     parser.add_argument('--root', required=True)
     parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--recover', '--recovery', '--corruption-recovery',
+                        dest='recover', action='store_true')
     args = parser.parse_args()
     control = args.control
+    recovery = args.recover or os.environ.get('MVR_RECOVERY', '').lower() in ('1', 'true', 'yes', 'on')
 
     def barrier(operation, phase):
         if control is None:
@@ -37,7 +41,7 @@ def main():
         (control / 'resume').unlink()
 
     if args.broker_fd is None:
-        serve(args.root, args.port, _test_hook=barrier)
+        serve(args.root, args.port, _test_hook=barrier, recovery=recovery)
     else:
         class PairedServer(Server):
             def __init__(self, port, store):
@@ -62,7 +66,8 @@ def main():
             def ready_info(self):
                 return dict(port='socketpair')
 
-        serve(args.root, args.port, _test_hook=barrier, _server_factory=PairedServer)
+        serve(args.root, args.port, _test_hook=barrier, _server_factory=PairedServer,
+              recovery=recovery)
 
 
 if __name__ == '__main__':
