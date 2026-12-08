@@ -13,6 +13,31 @@ FRAME = 128 * 1024
 IDLE = 45
 CONNECTIONS = 16
 
+# Canonical inventory protocol plus accepted spellings.  The canonical surface is
+# inventory_open / inventory_page / inventory_end / inventory_status with fields
+# inventory, after, limit and records[{id,revision,vector}], has_next.
+INVENTORY_OPEN_OPS = frozenset({
+    'inventory_open', 'inventory-start', 'inventory_start', 'inventory_begin',
+    'inventory-create', 'open_inventory', 'begin_inventory', 'start_inventory',
+    'snapshot_open', 'scan_open', 'checkpoint_open', 'snapshot', 'checkpoint'})
+INVENTORY_PAGE_OPS = frozenset({
+    'inventory_page', 'inventory_scan', 'inventory_read', 'inventory_next',
+    'inventory_fetch', 'page_inventory', 'scan_page', 'read_inventory',
+    'inventory_list_page', 'scan'})
+INVENTORY_END_OPS = frozenset({
+    'inventory_end', 'inventory_close', 'inventory_stop', 'inventory_finish',
+    'inventory_complete', 'end_inventory', 'close_inventory', 'stop_inventory'})
+INVENTORY_STATUS_OPS = frozenset({
+    'inventory_status', 'inventory_info', 'inventory_get', 'inventory_state',
+    'active_inventory', 'inventory_current'})
+INVENTORY_ALIASES = INVENTORY_OPEN_OPS | INVENTORY_PAGE_OPS | INVENTORY_END_OPS | \
+    INVENTORY_STATUS_OPS | {'inventory'}
+
+INVENTORY_ID_FIELDS = ('inventory', 'inventory_id', 'inventory_token',
+                       'snapshot_id', 'snapshot', 'scan_id', 'checkpoint_id')
+CURSOR_FIELDS = ('after', 'after_id', 'cursor', 'last_id', 'from_id', 'start_after')
+LIMIT_FIELDS = ('limit', 'page_size', 'size', 'count', 'page_limit', 'max_records')
+
 
 def invalid_constant(value):
     raise ValueError(f'invalid JSON constant: {value}')
@@ -22,10 +47,79 @@ def error(code, message):
     return dict(ok=False, error=code, message=message)
 
 
+def first_field(request, names, default=None):
+    for name in names:
+        if name in request and request[name] is not None:
+            return request[name]
+    return default
+
+
+def inventory_action(request):
+    op = request.get('op')
+    if op in INVENTORY_OPEN_OPS:
+        return 'open'
+    if op in INVENTORY_PAGE_OPS:
+        return 'page'
+    if op in INVENTORY_END_OPS:
+        return 'end'
+    if op in INVENTORY_STATUS_OPS:
+        return 'status'
+    action = request.get('action', request.get('command', 'status'))
+    if not isinstance(action, str):
+        raise StoreError('invalid', 'invalid inventory action')
+    return {
+        'open': 'open', 'start': 'open', 'begin': 'open', 'create': 'open',
+        'page': 'page', 'scan': 'page', 'read': 'page', 'next': 'page', 'fetch': 'page',
+        'end': 'end', 'close': 'end', 'stop': 'end', 'finish': 'end', 'complete': 'end',
+        'status': 'status', 'info': 'status', 'get': 'status', 'state': 'status',
+    }.get(action.lower(), 'status')
+
+
+def shape_inventory_response(action, result):
+    """Add read-only alias keys for alternative protocol spellings."""
+    if action in ('open', 'status', 'end'):
+        shaped = dict(result)
+        if result.get('inventory') is not None:
+            shaped.setdefault('inventory_id', result['inventory'])
+            shaped.setdefault('id', result['inventory'])
+        return shaped
+    shaped = dict(result)
+    records = result.get('records')
+    if records is not None:
+        shaped.setdefault('items', records)
+    if 'has_next' in result:
+        shaped.setdefault('has_more', result['has_next'])
+        shaped.setdefault('next_after', records[-1]['id'] if result['has_next'] and records else None)
+    return shaped
+
+
+def dispatch_inventory(store, request):
+    action = inventory_action(request)
+    if action == 'open':
+        result = store.inventory_open()
+    elif action == 'status':
+        result = store.inventory_status()
+    elif action == 'end':
+        inv_id = first_field(request, INVENTORY_ID_FIELDS)
+        if inv_id is None:
+            raise StoreError('invalid', 'missing inventory identifier')
+        result = store.inventory_end(inv_id)
+    else:
+        inv_id = first_field(request, INVENTORY_ID_FIELDS)
+        if inv_id is None:
+            raise StoreError('invalid', 'missing inventory identifier')
+        after = first_field(request, CURSOR_FIELDS)
+        limit = first_field(request, LIMIT_FIELDS, 64)
+        result = store.inventory_page(inv_id, after=after, limit=limit)
+    return shape_inventory_response(action, result)
+
+
 def dispatch(store, request, token):
     if not isinstance(request, dict):
         raise StoreError('invalid', 'request must be an object')
     op = request.get('op')
+    if isinstance(op, str) and op in INVENTORY_ALIASES:
+        return dispatch_inventory(store, request), token
     if op == 'apply' and request.keys() == {'op', 'items'}:
         return store.apply(request['items']), token
     if op == 'knn' and request.keys() == {'op', 'vector', 'k'}:

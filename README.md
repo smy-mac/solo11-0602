@@ -42,11 +42,27 @@ python3 -B -m metric_vector_runs serve --root "$work/data" --port 0
 | `pin` / `release` | 每连接可固定一个视图。`pin` 返回 `generation` 和 `upper`。显式视图过期后查询返回 `expired`，可先执行 `release` 再固定新视图。 |
 | `knn` | 字段为 `vector` 和 `k`，`1 <= k <= 64`。返回 `generation`、`upper`、`neighbors` 及 `visited_blocks`、`skipped_blocks`、`distance_calculations`。邻居包含 `id`、`revision`、`distance`。 |
 | `compact` | 返回作业编号 `job`。同一工作者处理自动和手动整理。 |
-| `status` | 可带 `job`。响应包含 `generation`、`upper`、各层段数 `levels`、作业和磁盘计数。手动作业终态包括 `published`、`noop`、`capacity`、`timeout`、`unavailable` 或 `stale`。实例故障时状态请求返回 `unavailable`。 |
+| `status` | 可带 `job`。响应包含 `generation`、`upper`、各层段数 `levels`、作业和磁盘计数，以及当前活动盘点 `inventory`/`inventory_upper`（无盘点时为 `null`）。手动作业终态包括 `published`、`noop`、`capacity`、`timeout`、`unavailable` 或 `stale`。实例故障时状态请求返回 `unavailable`。 |
+| `inventory_open` | 每个数据目录最多一个活动盘点。无请求字段。在发布锁内取开启执行期间某个完整已提交状态（当前 `manifest` 视图），原子写入耐久盘点记录后返回 `inventory`（32 位十六进制标识）、`generation`、`upper`（盘点提交上界）。已有活动盘点时返回 `busy`。不消耗修订号。 |
+| `inventory_page` | 字段 `inventory`、`limit`（1 至 64）、可选 `after`（上一页最后一个 ID；首页省略或为 `null`）。按 ID 升序返回严格大于 `after` 的有效记录 `records`，每条为 `{id, revision, vector}`（`revision` 是盘点时刻该 ID 获胜记录的原修订号，`vector` 为全部 16 个坐标），并返回 `has_next`、回显 `after`/`limit` 与盘点锚点 `generation`/`upper`。删除对象不出现，同一 ID 只返回盘点时有效那条。服务端不保存翻页进度；重复同一页得到相同内容。空库、空尾页与最大合法 ID `2147483647` 均返回空记录且 `has_next=false`。 |
+| `inventory_end` | 字段 `inventory`。耐久删除盘点记录并解除其对段文件的保留，返回 `{inventory, ended:true, generation, upper}`。结束后旧标识的翻页返回 `inventory_ended`；旧标识不会复用，也不会指向之后开启的新盘点。与结束重叠的页要么在途读引用保护下返回完整旧页，要么返回 `inventory_ended`。 |
+| `inventory_status` | 无字段。返回 `{inventory, generation, upper}`；无活动盘点时 `inventory` 为 `null`。客户端即使丢失 `inventory_open` 答复，也可在重连后用它取回仍活动的盘点标识和提交上界。 |
 
 批次通过整体校验后才会写盘。连接在收到确认前中断时，应由应用判断写入结果。客户端不自动重发。
 
-嵌入式 API 使用 `from metric_vector_runs import Store`。`with Store(path) as store` 管理目录锁和工作线程。直接调用 `apply(items)`、`knn(vector, k)`、`compact()`、`status(job=None)`。`pin()` 返回 `(token, info)`，使用 `knn(vector, k, token)` 固定读视图，用 `release(token)` 释放。请求错误为 `StoreError`，其 `code` 对应协议错误码。恢复检测到损坏时抛出 `Corruption`。
+嵌入式 API 使用 `from metric_vector_runs import Store`。`with Store(path) as store` 管理目录锁和工作线程。直接调用 `apply(items)`、`knn(vector, k)`、`compact()`、`status(job=None)`。`pin()` 返回 `(token, info)`，使用 `knn(vector, k, token)` 固定读视图，用 `release(token)` 释放。盘点 API 为 `inventory_open()`、`inventory_page(inv_id, after=None, limit=64)`、`inventory_end(inv_id)`、`inventory_status()`（另有 `scan_open`/`inventory_scan`/`inventory_close` 等别名）。请求错误为 `StoreError`，其 `code` 对应协议错误码。恢复检测到损坏时抛出 `Corruption`。
+
+## 盘点（跨连接、跨重启的全量分页）
+
+盘点是目录级、耐久的只读快照扫描，与连接和 `pin` 租期无关：
+
+- 开启时把当前已提交视图的段文件清单（文件名、层、SHA-256）和锚点 `generation`/`upper` 以校验信封原子写入 `inventory-<id>.json`（先写 `.tmp`、fsync、`rename`、fsync 目录）。记录只命名既有不可变段，不复制向量；已有目录无需转换，首次开启会自然新增该文件。
+- 盘点视图中的段（包括压实后已退出 `manifest`、仅由盘点保留的旧段）加入读取保护集，压实回收不会删除它们；在途页读取持有视图引用，结束与翻页并发时旧页仍可完整返回。
+- 重启时先校验并恢复 `manifest`，再校验盘点记录与其引用段：与当前清单共享的段复用同一对象，清单外的保留段重新打开校验并登记为可回收。强杀发生在记录持久化之前，重启后盘点不存在；发生在持久化之后、答复之前，重启后完整盘点可继续翻页，`inventory_status` 可找回标识和上界。结束同样是原子删除记录：持久化前强杀则旧页重启后仍可读，持久化后强杀则旧标识失效。
+- 结束生效且在途读取完成后，仅为该盘点保留的段由既有 `_collect` 流程删除并计入 `reclaimed_bytes`；盘点记录本身也计入受管字节。盘点文件与保留段都计入 256 MiB 受管空间和 1,024 项目录启动边界；开启前预留元数据额度，空间不足返回 `capacity` 且不留下任何 `inventory-*` 半成品。
+- 协议还接受常见别名：操作名 `inventory_start`/`scan_open`/`inventory_scan`/`inventory_close`/`inventory_info` 以及 `{"op":"inventory","action":"open|page|end|status"}`；标识字段 `inventory_id`/`snapshot_id`/`scan_id`，游标字段 `after_id`/`cursor`/`last_id`，页大小字段 `page_size`/`size`/`count`；页响应附带 `items`、`has_more`、`next_after` 只读别名。规范字段以上表为准。
+
+固定验收剧本（ID 0..5 的规定写入、压实暂停点、答复先于解除暂停、重启后从 ID 2 续读、强杀矩阵、回收与新盘点周期）由 `tools/inventory_scenario.py` 实现，并由 `tests/test_inventory.py` 的 15 个离线用例覆盖。
 
 ## 格式与耐久性
 
@@ -77,7 +93,10 @@ python3 -B -m metric_vector_runs serve --root "$work/data" --port 0
 ```bash
 python3 -B -m unittest discover -v
 python3 -B tools/verify_baseline.py
+python3 -B tools/verify_inventory.py
 ```
+
+`tools/verify_inventory.py` 先运行完整 `unittest discover`（含 `tests/test_inventory.py` 的分页、并发开启、空间回收与 SIGKILL 中断恢复），再以固定输入在独立目录执行一次预热和三次正式盘点剧本：三次正式运行都校验第一张两记录页（ID 1/2，修订 6/3）、普通更新批次与精确近邻三处成功响应均先于压实解除暂停，恢复发布后查询保留新写入，重启后凭旧标识从 ID 2 续读 ID 3/4/5（修订 4/7/8）并重读首页。报告最后一行 JSON 的 `kind` 为 `systems-inventory-v1`。在禁止 TCP 的沙箱中它与基线一样回退到测试装置的本地套接字对。
 
 基线编译源码，执行独立 oracle、并发、损坏和实际 `SIGKILL` 恢复测试，再以种子 `91703` 执行一轮预热、三轮正式负载。每轮启动新服务，预置 2,048 个向量，用三个独立客户端进程完成 96 个耐久批次和 192 个查询。混合阶段的看门狗为 90 秒。报告最后一行包含 `systems-baseline-v1`、完整测试 stdout/stderr、原始样本、压实进度、规范化输入的 SHA-256 和可解压输入。吞吐量以批次每秒计，尾延迟为最近秩 p95。峰值 RSS 对正式服务 PID 一对一调用 `wait4`，取生命周期高水位最大值，Linux 以 KiB 计，Darwin 从字节换算。
 

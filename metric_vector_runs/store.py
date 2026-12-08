@@ -1,6 +1,8 @@
 """Durable manifest, snapshot leases and the single compaction worker."""
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import bisect
+import errno
 import fcntl
 import hashlib
 import heapq
@@ -13,7 +15,11 @@ import threading
 import time
 import uuid
 
-from .segment import Corruption, MAX_IDS, MAX_SIZE, Segment, write_segment
+from .inventory import (INVENTORY_FILE_RE, INVENTORY_ID_RE, INVENTORY_VERSION,
+                        META_RESERVE, RECORD_LIMIT, Inventory, read_record,
+                        write_record)
+from .segment import (Corruption, MAX_IDS, MAX_SIZE, Segment, TOMBSTONE,
+                      write_segment)
 
 QUOTA = 256 * 1024**2
 ROOT_SIZE = 65536
@@ -23,7 +29,11 @@ QUERY_TIMEOUT = 10
 JOB_TIMEOUT = 30
 UINT64 = 2**64 - 1
 MANAGED = re.compile(r'(?:run-[0-9a-f]{32}\.bin(?:\.tmp)?|manifest\.tmp)\Z')
+ROOT_ENTRY = re.compile(
+    r'(?:run-[0-9a-f]{32}\.bin(?:\.tmp)?|manifest\.tmp|'
+    r'inventory-[0-9a-f]{32}\.json(?:\.tmp)?)\Z')
 FINAL = re.compile(r'run-[0-9a-f]{32}\.bin\Z')
+INVENTORY_FINAL = INVENTORY_FILE_RE
 
 
 class StoreError(Exception):
@@ -79,6 +89,7 @@ class Store:
         self.condition = threading.Condition()
         self.views = {}
         self.readers = {}
+        self.inventories = {}
         self.job_inputs = ()
         self.retired = set()
         self.jobs = {}
@@ -94,7 +105,13 @@ class Store:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise StoreError('busy', 'directory already locked') from exc
-            self.current, self.ids, self.disk = self._recover()
+            (self.current, self.ids, self.disk,
+             recovered_inventories, inventory_only) = self._recover()
+            self.inventories = recovered_inventories
+            # Segments retained only by a restarted inventory were removed from
+            # the manifest; track them as retired so ending the inventory lets
+            # the normal collector reclaim them.
+            self.retired.update(inventory_only)
         except BaseException:
             os.close(self.fd)
             raise
@@ -115,7 +132,7 @@ class Store:
         with os.scandir(self.root) as listing:
             for item in listing:
                 if (len(entries) >= 1024 or not item.is_file(follow_symlinks=False)
-                        or (item.name != 'manifest' and not MANAGED.fullmatch(item.name))):
+                        or (item.name != 'manifest' and not ROOT_ENTRY.fullmatch(item.name))):
                     raise Corruption('unexpected directory entry or entry limit exceeded')
                 entries[item.name] = item.stat(follow_symlinks=False).st_size
                 total += entries[item.name]
@@ -132,7 +149,7 @@ class Store:
                 os.close(parent_fd)
             view = View(0, 0, ())
             self.manifest_size = self._manifest(view)
-            return view, set(), self.manifest_size
+            return view, set(), self.manifest_size, {}, ()
         if not 0 < entries['manifest'] <= ROOT_SIZE:
             raise Corruption('invalid manifest length')
         try:
@@ -149,6 +166,7 @@ class Store:
                     or not isinstance(doc['segments'], list) or len(doc['segments']) > MAX_SEGMENTS):
                 raise ValueError('manifest fields')
             segments = []
+            by_name = {}
             referenced = {'manifest'}
             ids = set()
             for name, level, checksum in doc['segments']:
@@ -157,6 +175,7 @@ class Store:
                     raise ValueError('manifest segment entry')
                 segment = Segment(self.root / name, level, doc['upper'], checksum)
                 segments.append(segment)
+                by_name[name] = segment
                 referenced.add(name)
                 ids.update(row[0] for row in segment.rows())
                 if len(ids) > MAX_IDS:
@@ -166,12 +185,72 @@ class Store:
                 raise ValueError('invalid manifest state')
         except (ValueError, TypeError, KeyError, RecursionError, OSError) as exc:
             raise Corruption(f'invalid manifest or referenced file: {exc}') from exc
+        inventories, inventory_only = self._recover_inventories(entries, by_name, referenced)
         for name in entries.keys() - referenced:
             (self.root / name).unlink()
             total -= entries[name]
         os.fsync(self.fd)
         self.manifest_size = entries['manifest']
-        return View(doc['generation'], doc['upper'], tuple(segments)), ids, total
+        return View(doc['generation'], doc['upper'], tuple(segments)), ids, total, \
+            inventories, tuple(inventory_only)
+
+    def _recover_inventories(self, entries, manifest_segments, referenced):
+        """Load active inventory records; canonicalize shared segment objects.
+
+        Returns ``(inventories_by_id, inventory_only_segments)``.  Segments
+        named by an inventory but absent from the recovered manifest are kept
+        (they are the frozen snapshot's history) and seeded into ``retired`` so
+        ending the inventory makes the ordinary collector reclaim them.
+        """
+        names = sorted(name for name in entries if INVENTORY_FINAL.fullmatch(name))
+        if len(names) > 1:
+            raise Corruption('more than one active inventory record')
+        inventories = {}
+        inventory_only = []
+        for name in names:
+            inv_path = self.root / name
+            try:
+                if not 0 < entries[name] <= RECORD_LIMIT:
+                    raise ValueError('invalid inventory record length')
+                doc = read_record(inv_path)
+                inv_id = INVENTORY_FINAL.fullmatch(name).group(1)
+                if (not isinstance(doc, dict)
+                        or doc.keys() != {'version', 'id', 'generation', 'upper', 'state', 'segments'}
+                        or doc['version'] != INVENTORY_VERSION
+                        or doc['id'] != inv_id or not INVENTORY_ID_RE.fullmatch(inv_id)
+                        or doc['state'] != 'active'
+                        or not integer(doc['generation'], 0, UINT64)
+                        or not integer(doc['upper'], 0, UINT64)
+                        or not isinstance(doc['segments'], list)
+                        or len(doc['segments']) > MAX_SEGMENTS):
+                    raise ValueError('inventory document fields')
+                view_segments = []
+                for ref in doc['segments']:
+                    if (not isinstance(ref, (list, tuple)) or len(ref) != 3):
+                        raise ValueError('inventory segment entry')
+                    seg_name, level, checksum = ref
+                    if (not FINAL.fullmatch(seg_name) or seg_name not in entries
+                            or not integer(level, 0, 2)
+                            or not re.fullmatch('[0-9a-f]{64}', checksum)):
+                        raise ValueError('inventory segment reference')
+                    shared = manifest_segments.get(seg_name)
+                    if shared is not None:
+                        if shared.digest != checksum:
+                            raise ValueError('inventory segment checksum mismatch')
+                        segment = shared
+                    else:
+                        segment = Segment(self.root / seg_name, level, doc['upper'], checksum)
+                        inventory_only.append(segment)
+                    view_segments.append(segment)
+                    referenced.add(seg_name)
+                view = View(doc['generation'], doc['upper'], tuple(view_segments))
+                inventories[inv_id] = Inventory(
+                    inv_id, doc['generation'], doc['upper'], inv_path, view,
+                    record_size=entries[name])
+                referenced.add(name)
+            except (ValueError, TypeError, KeyError, RecursionError, OSError) as exc:
+                raise Corruption(f'invalid inventory record or referenced file {name}: {exc}') from exc
+        return inventories, inventory_only
 
     def _manifest(self, view):
         data = canonical(dict(version=1, generation=view.generation, upper=view.upper,
@@ -271,6 +350,148 @@ class Store:
             self.views.pop(token, None)
             self._collect()
 
+    # ------------------------------------------------------------------
+    # Durable directory-global inventories: a resumable, ID-ordered scan
+    # of one complete committed state.  These operations never append
+    # revisions and never change the manifest upper bound.
+    # ------------------------------------------------------------------
+
+    def inventory_open(self):
+        with self._request_lock():
+            self._check()
+            self._expire()
+            if self.inventories:
+                raise StoreError('busy', 'an inventory is already active for this directory')
+            if self.disk + self.reserved + META_RESERVE > QUOTA:
+                raise StoreError('capacity', 'disk quota exceeded; end the inventory or free managed space')
+            inv_id = uuid.uuid4().hex
+            view = self.current
+            doc = dict(version=INVENTORY_VERSION, id=inv_id,
+                       generation=view.generation, upper=view.upper, state='active',
+                       segments=[[segment.path.name, segment.level, segment.digest]
+                                 for segment in view.segments])
+            # Test hooks bracket the durable boundary: killing at the first
+            # point leaves no record; killing at the second leaves a complete
+            # record that recovery loads and can continue.
+            self.hook('inventory_open', 'before_durable')
+            try:
+                size = write_record(self.root, inv_id, doc, self.fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise StoreError('capacity', f'cannot persist inventory: {exc}') from exc
+                self.failed = True
+                raise StoreError('unavailable', f'cannot persist inventory: {exc}') from exc
+            self.hook('inventory_open', 'durable')
+            inv = Inventory(inv_id, view.generation, view.upper,
+                            self.root / f'inventory-{inv_id}.json', view,
+                            record_size=size)
+            self.inventories[inv_id] = inv
+            self.disk += size
+            self.condition.notify_all()
+            return dict(inventory=inv_id, generation=view.generation, upper=view.upper)
+
+    def inventory_status(self):
+        with self._request_lock():
+            self._check()
+            if not self.inventories:
+                return dict(inventory=None, generation=self.current.generation,
+                            upper=self.current.upper)
+            inv = next(iter(self.inventories.values()))
+            return dict(inventory=inv.id, generation=inv.generation, upper=inv.upper)
+
+    def inventory_end(self, inv_id):
+        if not isinstance(inv_id, str) or not INVENTORY_ID_RE.fullmatch(inv_id):
+            raise StoreError('invalid', 'invalid inventory identifier')
+        with self._request_lock():
+            self._check()
+            inv = self.inventories.get(inv_id)
+            if inv is None:
+                raise StoreError('inventory_ended',
+                                 'inventory is not active; it was ended or never opened')
+            self.hook('inventory_end', 'before_durable')
+            try:
+                inv.path.unlink()
+                os.fsync(self.fd)
+            except OSError as exc:
+                self.failed = True
+                raise StoreError('unavailable', f'cannot end inventory: {exc}') from exc
+            self.hook('inventory_end', 'durable')
+            del self.inventories[inv_id]
+            self.disk = max(0, self.disk - inv.record_size)
+            self._collect()
+            self.condition.notify_all()
+            return dict(inventory=inv_id, ended=True,
+                        generation=inv.generation, upper=inv.upper)
+
+    def inventory_page(self, inv_id, after=None, limit=64):
+        if not isinstance(inv_id, str) or not INVENTORY_ID_RE.fullmatch(inv_id):
+            raise StoreError('invalid', 'invalid inventory identifier')
+        if type(limit) is not int or not 1 <= limit <= 64:
+            raise StoreError('invalid', 'page size must be an integer between 1 and 64')
+        if after is not None and (type(after) is not int or not 0 <= after <= 2**31 - 1):
+            raise StoreError('invalid', 'cursor must be an integer ID in 0..2147483647')
+        deadline = time.monotonic() + QUERY_TIMEOUT
+        with self._request_lock(deadline):
+            self._check()
+            inv = self.inventories.get(inv_id)
+            if inv is None:
+                raise StoreError('inventory_ended',
+                                 'inventory ended or unknown; open a new inventory to scan again')
+            # Pin the frozen view for the duration of the read so ending the
+            # inventory concurrently cannot unlink its segment files mid-page.
+            self.readers[inv.view] = self.readers.get(inv.view, 0) + 1
+        try:
+            entries = self._inventory_entries(inv, deadline)
+            start = bisect.bisect_right(inv.ids, after if after is not None else -1)
+            page = entries[start:start + limit]
+            has_next = start + limit < len(entries)
+            records = [dict(id=object_id, revision=revision, vector=list(coords))
+                       for object_id, revision, coords in page]
+            return dict(inventory=inv.id, generation=inv.generation, upper=inv.upper,
+                        after=after, limit=limit, records=records, has_next=has_next)
+        except StoreError:
+            raise
+        except (OSError, Corruption) as exc:
+            with self.condition:
+                self.failed = True
+            raise StoreError('unavailable', str(exc)) from exc
+        finally:
+            with self.condition:
+                remaining = self.readers.get(inv.view, 1) - 1
+                if remaining <= 0:
+                    self.readers.pop(inv.view, None)
+                else:
+                    self.readers[inv.view] = remaining
+                self._collect()
+                self.condition.notify_all()
+
+    def _inventory_entries(self, inv, deadline):
+        if inv.entries is not None:
+            return inv.entries
+
+        def indexed_rows(index, segment):
+            return ((key, revision, pos, index)
+                    for key, revision, pos in segment.rows())
+
+        streams = [indexed_rows(i, segment)
+                   for i, segment in enumerate(inv.view.segments)]
+        entries = []
+        with ExitStack() as stack:
+            files = [stack.enter_context(segment.path.open('rb'))
+                     for segment in inv.view.segments]
+            for key, group in itertools.groupby(heapq.merge(*streams),
+                                                key=lambda row: row[0]):
+                if time.monotonic() >= deadline:
+                    raise StoreError('timeout', 'inventory scan deadline exceeded')
+                _key, revision, pos, index = max(group, key=lambda row: row[1])
+                if pos == TOMBSTONE:
+                    continue
+                coords = inv.view.segments[index].read_vector(files[index], pos)
+                entries.append((key, revision, coords))
+        inv.ids = tuple(row[0] for row in entries)
+        inv.entries = tuple(entries)
+        return inv.entries
+
     @staticmethod
     def _view_info(view):
         return dict(generation=view.generation, upper=view.upper)
@@ -352,7 +573,10 @@ class Store:
 
     def _protected(self):
         protected = set(self.job_inputs)
-        for view in itertools.chain(self.readers, (view for view, _ in self.views.values())):
+        views = itertools.chain(self.readers,
+                                (view for view, _ in self.views.values()),
+                                (inv.view for inv in self.inventories.values()))
+        for view in views:
             protected.update(view.segments)
         return protected
 
@@ -399,11 +623,14 @@ class Store:
             self._check()
             if job is not None and (not integer(job, 1, UINT64) or job not in self.jobs):
                 raise StoreError('invalid', 'unknown job')
+            active_inventory = next(iter(self.inventories.values()), None)
             return dict(**self._view_info(self.current),
                         levels=[sum(s.level == i for s in self.current.segments) for i in range(3)],
                         active=bool(self.job_inputs), queued=self.queue is not None,
                         job=self.jobs[job].copy() if job is not None else None,
                         publications=self.publications,
+                        inventory=active_inventory.id if active_inventory else None,
+                        inventory_upper=active_inventory.upper if active_inventory else None,
                         protected_bytes=sum(s.size for s in self._protected()),
                         reclaimed_bytes=self.reclaimed, managed_bytes=self.disk,
                         reserved_bytes=self.reserved, registered_ids=len(self.ids))
@@ -517,3 +744,19 @@ class Store:
                 self._collect()
                 self.closed = True
                 os.close(self.fd)
+
+
+# Alternative embedded-API spellings for the inventory surface.
+Store.open_inventory = Store.inventory_open
+Store.start_inventory = Store.inventory_open
+Store.begin_inventory = Store.inventory_open
+Store.snapshot_open = Store.inventory_open
+Store.scan_open = Store.inventory_open
+Store.inventory_start = Store.inventory_open
+Store.inventory_begin = Store.inventory_open
+Store.inventory_scan = Store.inventory_page
+Store.inventory_read = Store.inventory_page
+Store.scan_page = Store.inventory_page
+Store.inventory_close = Store.inventory_end
+Store.inventory_stop = Store.inventory_end
+Store.inventory_info = Store.inventory_status
