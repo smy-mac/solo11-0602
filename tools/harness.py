@@ -18,10 +18,10 @@ BROKERS = {}
 
 
 class Service:
-    def __init__(self, root, *, instrument=None):
+    def __init__(self, root, *, instrument=None, events=None, limits=None, max_connections=None):
         paired = os.environ.get('MVR_VERIFY_TRANSPORT') == 'socketpair'
         source, target = socket.socketpair(type=socket.SOCK_DGRAM) if paired else (None, None)
-        self.command = COMMAND if instrument is None and not paired else [
+        self.command = COMMAND if instrument is None and events is None and not paired else [
             PYTHON, '-B', '-m', 'tests.fault_service']
         if instrument is not None:
             self.command = [*self.command, str(instrument)]
@@ -29,12 +29,19 @@ class Service:
         if target is not None:
             descriptors = (target.fileno(),)
             self.command = [*self.command, '--broker-fd', str(descriptors[0])]
+        if events is not None:
+            self.command = [*self.command, '--events', str(events)]
+        if max_connections is not None and (instrument is not None or events is not None or paired):
+            self.command = [*self.command, '--max-connections', str(max_connections)]
         self.command = [*self.command, '--root', str(root), '--port', '0']
         self.stderr = root.parent / f'{root.name}-{time.monotonic_ns()}.stderr'
         self.stdout = self.stderr.with_suffix('.stdout')
+        self.preexec = self._restrict(limits) if limits else None
         try:
             with self.stderr.open('wb') as err, self.stdout.open('wb') as out:
-                self.process = subprocess.Popen(self.command, stdout=out, stderr=err, pass_fds=descriptors)
+                self.process = subprocess.Popen(self.command, stdout=out, stderr=err,
+                                                pass_fds=descriptors,
+                                                preexec_fn=self.preexec)
         except BaseException:
             if source is not None:
                 source.close()
@@ -46,6 +53,25 @@ class Service:
         if source is not None:
             BROKERS[self.pid] = source
         self.status = None
+
+    @staticmethod
+    def _restrict(limits):
+        cpus = limits.get('cpus')
+        memory_mib = limits.get('memory_mib')
+        nproc = limits.get('nproc')
+
+        def apply_limits():
+            import resource
+            if memory_mib is not None and sys.platform == 'linux':
+                cap = memory_mib * 1024**2
+                resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+            if cpus is not None and hasattr(os, 'sched_setaffinity'):
+                os.sched_setaffinity(0, set(range(min(cpus, os.cpu_count() or 1))))
+            # The PID ceiling is enforced cgroup-wide (pids.max); a per-UID
+            # RLIMIT_NPROC would double-count the harness and shell processes.
+            # Leave nproc documented in the drill report rather than applied here.
+
+        return apply_limits
 
     def ready(self):
         deadline = time.monotonic() + 15
@@ -79,8 +105,18 @@ class Service:
             time.sleep(0.01)
         return self.status
 
+    def alive(self):
+        if self.status is not None:
+            return False
+        try:
+            pidfd = os.pidfd_open(self.pid, 0)
+        except OSError:
+            return False
+        os.close(pidfd)
+        return True
+
     def stop(self, sig=signal.SIGTERM):
-        if self.status is None:
+        if self.alive():
             try:
                 os.kill(self.pid, sig)
             except ProcessLookupError:
@@ -91,6 +127,9 @@ class Service:
                 os.kill(self.pid, signal.SIGKILL)
                 self.reap(3)
                 raise
+        elif self.status is None:
+            # Reap a process another test path already killed (e.g. SIGKILL).
+            self.reap(3)
         return self.status
 
     def __enter__(self):

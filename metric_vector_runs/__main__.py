@@ -28,6 +28,12 @@ def dispatch(store, request, token):
     op = request.get('op')
     if op == 'apply' and request.keys() == {'op', 'items'}:
         return store.apply(request['items']), token
+    if op == 'submit' and request.keys() == {'op', 'producer', 'batch', 'items'}:
+        return store.submit(request['producer'], request['batch'], request['items']), token
+    if op == 'result' and request.keys() == {'op', 'producer', 'batch'}:
+        return store.result(request['producer'], request['batch']), token
+    if op == 'settle' and request.keys() == {'op', 'producer', 'batch'}:
+        return store.settle(request['producer'], request['batch']), token
     if op == 'knn' and request.keys() == {'op', 'vector', 'k'}:
         return store.knn(request['vector'], request['k'], token), token
     if op == 'pin' and request.keys() == {'op'}:
@@ -96,12 +102,13 @@ class Handler(socketserver.BaseRequestHandler):
 
 class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
-    request_queue_size = CONNECTIONS
 
-    def __init__(self, port, store):
+    def __init__(self, port, store, max_connections=CONNECTIONS):
         self.store = store
         self.connections = set()
         self.lock = threading.Lock()
+        self.max_connections = max_connections
+        self.request_queue_size = max_connections
         super().__init__(self.address(port), Handler)
 
     @staticmethod
@@ -113,7 +120,7 @@ class Server(socketserver.ThreadingTCPServer):
 
     def process_request(self, request, address):
         with self.lock:
-            if len(self.connections) >= CONNECTIONS:
+            if len(self.connections) >= self.max_connections:
                 try:
                     request.settimeout(0.1)
                     request.sendall(frame(error('busy', 'connection limit')))
@@ -146,7 +153,7 @@ class Server(socketserver.ThreadingTCPServer):
         super().server_close()
 
 
-def serve(root, port, *, _test_hook=None, _server_factory=Server):
+def serve(root, port, *, _test_hook=None, _server_factory=Server, _max_connections=CONNECTIONS):
     stop = threading.Event()
 
     def stopping(*args):
@@ -154,7 +161,8 @@ def serve(root, port, *, _test_hook=None, _server_factory=Server):
 
     signal.signal(signal.SIGTERM, stopping)
     signal.signal(signal.SIGINT, stopping)
-    with Store(root, _test_hook=_test_hook) as store, _server_factory(port, store) as server:
+    with Store(root, _test_hook=_test_hook) as store, \
+            _server_factory(port, store, max_connections=_max_connections) as server:
         server.timeout = 0.2
         print(json.dumps(dict(ready=True, platform=sys.platform, **server.ready_info())), flush=True)
         while not stop.is_set():

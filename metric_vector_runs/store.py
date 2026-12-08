@@ -13,6 +13,8 @@ import threading
 import time
 import uuid
 
+from .ledger import (WINDOW, PRODUCERS, MAX_BATCH, MAX_LEDGER_SIZE, LedgerError,
+                     LedgerState, load_ledger, write_ledger)
 from .segment import Corruption, MAX_IDS, MAX_SIZE, Segment, write_segment
 
 QUOTA = 256 * 1024**2
@@ -22,7 +24,7 @@ LEASE = 30
 QUERY_TIMEOUT = 10
 JOB_TIMEOUT = 30
 UINT64 = 2**64 - 1
-MANAGED = re.compile(r'(?:run-[0-9a-f]{32}\.bin(?:\.tmp)?|manifest\.tmp)\Z')
+MANAGED = re.compile(r'(?:run-[0-9a-f]{32}\.bin(?:\.tmp)?|ledger-[0-9a-f]{32}\.bin(?:\.tmp)?|manifest\.tmp)\Z')
 FINAL = re.compile(r'run-[0-9a-f]{32}\.bin\Z')
 
 
@@ -64,6 +66,18 @@ def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(',', ':')).encode()
 
 
+def numbered(value, name, *, producer=False):
+    """Strict validation: JSON booleans are rejected; producer is 1..16, batch is int64-positive."""
+    if not integer(value, 1, PRODUCERS if producer else MAX_BATCH):
+        raise StoreError('invalid', f'{name} must be an integer between 1 and {PRODUCERS if producer else MAX_BATCH}')
+    return value
+
+
+def batch_payload(items):
+    """Canonicalize the original operation objects; JSON field order is irrelevant."""
+    return canonical(items)
+
+
 @dataclass(frozen=True, eq=False)
 class View:
     generation: int
@@ -88,6 +102,10 @@ class Store:
         self.close_lock = threading.Lock()
         self.reserved = 0
         self.manifest_size = 0
+        self.ledger = LedgerState()
+        self.ledger_name = None
+        self.ledger_digest = None
+        self.ledger_size = 0
         self.hook = _test_hook or (lambda operation, phase: None)
         try:
             try:
@@ -131,7 +149,7 @@ class Store:
             finally:
                 os.close(parent_fd)
             view = View(0, 0, ())
-            self.manifest_size = self._manifest(view)
+            self.manifest_size = self._manifest(view, None)
             return view, set(), self.manifest_size
         if not 0 < entries['manifest'] <= ROOT_SIZE:
             raise Corruption('invalid manifest length')
@@ -142,12 +160,21 @@ class Store:
             if len(raw) > ROOT_SIZE or hashlib.sha256(payload).hexdigest().encode() != digest:
                 raise ValueError('manifest checksum')
             doc = json.loads(payload)
-            if (not isinstance(doc, dict) or doc.keys() != {'version', 'generation', 'upper', 'segments'}
+            if (not isinstance(doc, dict)
+                    or not doc.keys() <= {'version', 'generation', 'upper', 'segments', 'ledger'}
+                    or not doc.keys() >= {'version', 'generation', 'upper', 'segments'}
                     or type(doc['version']) is not int or doc['version'] != 1
                     or not integer(doc['generation'], 0, UINT64)
                     or not integer(doc['upper'], 0, UINT64)
                     or not isinstance(doc['segments'], list) or len(doc['segments']) > MAX_SEGMENTS):
                 raise ValueError('manifest fields')
+            ledger_ref = doc.get('ledger')
+            if ledger_ref is not None:
+                if (not isinstance(ledger_ref, list) or len(ledger_ref) != 2
+                        or not all(isinstance(part, str) for part in ledger_ref)
+                        or not re.fullmatch(r'ledger-[0-9a-f]{32}\.bin', ledger_ref[0])
+                        or not re.fullmatch('[0-9a-f]{64}', ledger_ref[1])):
+                    raise ValueError('manifest ledger entry')
             segments = []
             referenced = {'manifest'}
             ids = set()
@@ -164,7 +191,15 @@ class Store:
             if ((doc['generation'] == 0) != (doc['upper'] == 0)
                     or max((s.max_revision for s in segments), default=0) != doc['upper']):
                 raise ValueError('invalid manifest state')
-        except (ValueError, TypeError, KeyError, RecursionError, OSError) as exc:
+            if ledger_ref is not None:
+                name, ledger_digest = ledger_ref
+                if name not in entries or name in referenced:
+                    raise ValueError('missing referenced ledger')
+                ledger = load_ledger(self.root / name, ledger_digest, doc['upper'])
+                referenced.add(name)
+                self.ledger, self.ledger_name, self.ledger_digest = ledger, name, ledger_digest
+                self.ledger_size = entries[name]
+        except (ValueError, TypeError, KeyError, RecursionError, OSError, LedgerError) as exc:
             raise Corruption(f'invalid manifest or referenced file: {exc}') from exc
         for name in entries.keys() - referenced:
             (self.root / name).unlink()
@@ -173,9 +208,12 @@ class Store:
         self.manifest_size = entries['manifest']
         return View(doc['generation'], doc['upper'], tuple(segments)), ids, total
 
-    def _manifest(self, view):
-        data = canonical(dict(version=1, generation=view.generation, upper=view.upper,
-                              segments=[(s.path.name, s.level, s.digest) for s in view.segments]))
+    def _manifest(self, view, ledger_ref):
+        doc = dict(version=1, generation=view.generation, upper=view.upper,
+                   segments=[(s.path.name, s.level, s.digest) for s in view.segments])
+        if ledger_ref is not None:
+            doc['ledger'] = ledger_ref
+        data = canonical(doc)
         payload = hashlib.sha256(data).hexdigest().encode() + b'\n' + data
         tmp = self.root / 'manifest.tmp'
         with tmp.open('xb') as file:
@@ -185,6 +223,35 @@ class Store:
         os.replace(tmp, self.root / 'manifest')
         os.fsync(self.fd)
         return len(payload)
+
+    def _write_ledger(self, state):
+        path = self.root / f'ledger-{uuid.uuid4().hex}.bin'
+        tmp = path.with_suffix('.bin.tmp')
+        try:
+            digest = write_ledger(tmp, state)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            os.fsync(self.fd)
+            raise
+        os.replace(tmp, path)
+        os.fsync(self.fd)
+        return path.name, digest
+
+    def _adopt_ledger(self, state, name, digest):
+        """Switch the in-memory root to a published ledger and reclaim the old file.
+
+        Only segments and the manifest are charged to ``disk`` during publish;
+        the freshly written ledger is not yet counted.  The swap therefore adds
+        the new ledger size, removes the old one, and only then unlinks the
+        obsolete file so every on-disk managed byte is accounted exactly once.
+        """
+        old_name, old_size = self.ledger_name, self.ledger_size
+        new_size = (self.root / name).stat().st_size
+        self.ledger, self.ledger_name, self.ledger_digest, self.ledger_size = state, name, digest, new_size
+        self.disk += new_size - old_size
+        if old_name is not None:
+            (self.root / old_name).unlink()
+            os.fsync(self.fd)
 
     def _build(self, rows, level, upper):
         path = self.root / f'run-{uuid.uuid4().hex}.bin'
@@ -198,6 +265,12 @@ class Store:
         os.replace(tmp, path)
         os.fsync(self.fd)
         return Segment(path, level, upper, digest)
+
+    def _capacity(self, extra_segments, extra_bytes):
+        if (len(self.current.segments) + extra_segments > MAX_SEGMENTS
+                or len(self.retired) + len(self.current.segments) >= 1020
+                or self.disk + self.reserved + extra_bytes > QUOTA):
+            raise StoreError('capacity', 'segment or disk quota; release views or compact')
 
     @contextmanager
     def _request_lock(self, deadline=None):
@@ -213,11 +286,14 @@ class Store:
         if self.failed or self.closing:
             raise StoreError('unavailable', 'store stopped; reopen to recover')
 
-    def _publish(self, segments, upper, operation):
+    def _publish(self, segments, upper, operation, ledger_ref=Ellipsis):
         if self.current.generation == UINT64:
             raise Corruption('manifest generation exhausted')
+        if ledger_ref is Ellipsis:
+            ledger_ref = (None if self.ledger_name is None
+                          else [self.ledger_name, self.ledger_digest])
         view = View(self.current.generation + 1, upper, segments)
-        size = self._manifest(view)
+        size = self._manifest(view, ledger_ref)
         self.hook(operation, 'manifest_durable')
         self.disk += size - self.manifest_size
         self.manifest_size = size
@@ -231,10 +307,7 @@ class Store:
             ids = {key for key, _ in operations} - self.ids
             if len(self.ids) + len(ids) > MAX_IDS or self.current.upper + len(operations) > UINT64:
                 raise StoreError('capacity', 'registered ID or revision limit')
-            if (len(self.current.segments) >= MAX_SEGMENTS
-                    or len(self.retired) + len(self.current.segments) >= 1020 or
-                    self.disk + self.reserved + 2 * (MAX_SIZE + ROOT_SIZE) > QUOTA):
-                raise StoreError('capacity', 'segment or disk quota; release views or compact')
+            self._capacity(1, 2 * (MAX_SIZE + ROOT_SIZE))
             first = self.current.upper + 1
             upper = first + len(operations) - 1
             winners = {key: (revision, value) for revision, (key, value) in enumerate(operations, first)}
@@ -249,6 +322,93 @@ class Store:
                 self.failed = True
                 raise StoreError('unavailable', str(exc)) from exc
             return dict(first_revision=first, last_revision=upper)
+
+    def submit(self, producer, batch_no, items):
+        producer = numbered(producer, 'producer', producer=True)
+        batch_no = numbered(batch_no, 'batch')
+        operations = batch(items)
+        payload = batch_payload(items)
+        with self._request_lock():
+            self._check()
+            state = self.ledger
+            settled, committed = state.settled(producer), state.committed(producer)
+            if batch_no <= settled:
+                raise StoreError('settled', f'batch {batch_no} has already been settled')
+            existing = state.record(producer, batch_no)
+            if existing is not None:
+                # Idempotent replay: no revisions, no files and no durable sync are touched.
+                if existing.payload != payload:
+                    raise StoreError('conflict', 'batch number reused with different operations')
+                self.hook('submit', 'replay')
+                return dict(first_revision=existing.first, last_revision=existing.last,
+                            producer=producer, batch=batch_no, replayed=True)
+            if batch_no != committed + 1:
+                raise StoreError('gap', f'expected batch {committed + 1} for producer {producer}')
+            if state.open_count(producer) >= WINDOW:
+                raise StoreError('window_full', 'at most eight unsettled batches per producer')
+            ids = {key for key, _ in operations} - self.ids
+            if len(self.ids) + len(ids) > MAX_IDS or self.current.upper + len(operations) > UINT64:
+                raise StoreError('capacity', 'registered ID or revision limit')
+            # One new segment and one ledger rewrite, plus the manifest swap reservation.
+            self._capacity(1, MAX_SIZE + MAX_LEDGER_SIZE + 2 * ROOT_SIZE)
+            first = self.current.upper + 1
+            upper = first + len(operations) - 1
+            winners = {key: (revision, value)
+                       for revision, (key, value) in enumerate(operations, first)}
+            try:
+                segment = self._build(((key, *winners[key]) for key in sorted(winners)), 0, upper)
+                self.hook('submit', 'segment_durable')
+                self.disk += segment.size
+                next_state = state.add(producer, batch_no, first, upper, payload)
+                name, digest = self._write_ledger(next_state)
+                self.hook('submit', 'ledger_durable')
+                self._publish(self.current.segments + (segment,), upper, 'submit',
+                              ledger_ref=[name, digest])
+                self._adopt_ledger(next_state, name, digest)
+                self.ids.update(ids)
+            except (OSError, Corruption, LedgerError) as exc:
+                self.failed = True
+                raise StoreError('unavailable', str(exc)) from exc
+            return dict(first_revision=first, last_revision=upper,
+                        producer=producer, batch=batch_no, replayed=False)
+
+    def result(self, producer, batch_no):
+        producer = numbered(producer, 'producer', producer=True)
+        batch_no = numbered(batch_no, 'batch')
+        with self._request_lock():
+            self._check()
+            if batch_no <= self.ledger.settled(producer):
+                raise StoreError('settled', f'batch {batch_no} has already been settled')
+            record = self.ledger.record(producer, batch_no)
+            if record is None:
+                raise StoreError('unknown', 'no successful batch with that number yet')
+            return dict(first_revision=record.first, last_revision=record.last,
+                        producer=producer, batch=batch_no, replayed=True)
+
+    def settle(self, producer, batch_no):
+        producer = numbered(producer, 'producer', producer=True)
+        batch_no = numbered(batch_no, 'batch')
+        with self._request_lock():
+            self._check()
+            state = self.ledger
+            settled, committed = state.settled(producer), state.committed(producer)
+            if batch_no > committed:
+                raise StoreError('invalid', 'cannot settle a batch that has not been committed')
+            if batch_no <= settled:
+                # Repeated settlement is idempotent and performs no writes.
+                return dict(producer=producer, batch=batch_no, settled=settled)
+            self._capacity(0, MAX_LEDGER_SIZE + ROOT_SIZE)
+            next_state = state.settle_to(producer, batch_no)
+            try:
+                name, digest = self._write_ledger(next_state)
+                self.hook('settle', 'ledger_durable')
+                self._publish(self.current.segments, self.current.upper, 'settle',
+                              ledger_ref=[name, digest])
+                self._adopt_ledger(next_state, name, digest)
+            except (OSError, Corruption, LedgerError) as exc:
+                self.failed = True
+                raise StoreError('unavailable', str(exc)) from exc
+            return dict(producer=producer, batch=batch_no, settled=batch_no)
 
     def _expire(self):
         now = time.monotonic()
@@ -399,6 +559,9 @@ class Store:
             self._check()
             if job is not None and (not integer(job, 1, UINT64) or job not in self.jobs):
                 raise StoreError('invalid', 'unknown job')
+            producers = {str(producer): dict(settled=settled, committed=committed,
+                                             open_batches=committed - settled)
+                         for producer, settled, committed in self.ledger.producers}
             return dict(**self._view_info(self.current),
                         levels=[sum(s.level == i for s in self.current.segments) for i in range(3)],
                         active=bool(self.job_inputs), queued=self.queue is not None,
@@ -406,7 +569,8 @@ class Store:
                         publications=self.publications,
                         protected_bytes=sum(s.size for s in self._protected()),
                         reclaimed_bytes=self.reclaimed, managed_bytes=self.disk,
-                        reserved_bytes=self.reserved, registered_ids=len(self.ids))
+                        reserved_bytes=self.reserved, registered_ids=len(self.ids),
+                        ledger_bytes=self.ledger_size, producers=producers)
 
     def _select(self, manual):
         segments = self.current.segments
