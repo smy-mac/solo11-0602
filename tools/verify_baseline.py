@@ -147,6 +147,26 @@ def main():
                 peak_rss='max across three formal service PIDs; each PID uniquely reaped by direct controller wait4; Linux KiB, Darwin bytes divided by 1024')
             assert all(hashlib.sha256(file.read_bytes()).hexdigest() ==
                        report['source_sha256'][str(file.relative_to(ROOT))] for file in source_files)
+            chunked_base = path / 'chunked'
+            run_command([PYTHON, '-B', 'tools/verify_chunked.py', 'all',
+                         '--base', str(chunked_base)], 300, commands, env)
+            chunked_report = json.loads((chunked_base / 'chunked-report.json').read_text())
+            assert chunked_report.get('kind') == 'chunked-verification-v1' and chunked_report.get('ok'), \
+                chunked_report.get('drill_failure') or chunked_report.get('kill_cases')
+            report['chunked'] = dict(
+                kind=chunked_report['kind'], ok=chunked_report['ok'],
+                drill_summary=chunked_report.get('drill_summary'),
+                drill_rounds=[dict(round=r['round'], warmup=r['warmup'],
+                                   ordering_ok=r['ordering_ok'],
+                                   advances=r['advances'], peak_rss_kib=r['peak_rss_kib'])
+                              for r in chunked_report.get('drill_rounds', [])],
+                kill_cases=[dict(case=c.get('case'), ok=c.get('ok'),
+                                 recovered=c.get('recovered'),
+                                 continuation=c.get('continuation'),
+                                 final=c.get('final_restart'))
+                            for c in chunked_report.get('kill_cases', [])])
+            checks.append(dict(name='chunked resumable compaction: one warmup + three formal drills '
+                                    'and four SIGKILL boundaries (0/72/144) pass', passed=True))
             outcome = 0
         except Exception:
             error = traceback.format_exc()

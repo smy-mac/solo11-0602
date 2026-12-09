@@ -42,7 +42,10 @@ python3 -B -m metric_vector_runs serve --root "$work/data" --port 0
 | `pin` / `release` | 每连接可固定一个视图。`pin` 返回 `generation` 和 `upper`。显式视图过期后查询返回 `expired`，可先执行 `release` 再固定新视图。 |
 | `knn` | 字段为 `vector` 和 `k`，`1 <= k <= 64`。返回 `generation`、`upper`、`neighbors` 及 `visited_blocks`、`skipped_blocks`、`distance_calculations`。邻居包含 `id`、`revision`、`distance`。 |
 | `compact` | 返回作业编号 `job`。同一工作者处理自动和手动整理。 |
-| `status` | 可带 `job`。响应包含 `generation`、`upper`、各层段数 `levels`、作业和磁盘计数。手动作业终态包括 `published`、`noop`、`capacity`、`timeout`、`unavailable` 或 `stale`。实例故障时状态请求返回 `unavailable`。 |
+| `task_begin` | 受理一个可分次推进的压实任务，无请求字段。任务输入冻结为受理瞬间清单中的全部当前段；此后 `apply` 产生的新段不扩大范围。同一目录同时最多一个未完成任务。返回 `task`（32 位十六进制标识）、`total`（输入中不同 ID 数，删除标记计入、重复 ID 只计一次）、`completed`、`remaining`、`published`、`phase`、`generation`、`upper`。任务受理即把 `task-<id>.json` 状态原子落盘。 |
+| `task_step` | 字段 `task`、`expected`、`limit`。`limit` 为 1 至 32,768 的整数；本次处理 `min(limit, total-completed)` 个尚未持久完成的不同 ID，按 ID 升序逐个裁决保留的最高修订（含墓碑），即使产物随后被丢弃也计入本次工作量。`expected` 是调用方已知的已持久完成数，受理时在发布锁内做比较并占用本次推进位：`expected` 与服务端不一致返回 `conflict`，已有推进在途返回 `busy`，非法 `limit`/`expected`/任务标识返回 `invalid`；这些请求不改变进度或数据。成功响应含 `processed`、`completed`、`remaining`、`published`。每个切片的裁决结果先写成校验段并把新的 `completed` 与切片清单原子写入任务状态，这是持久边界；已完成的 ID 在后续推进中不再重新裁决。最后一次推进在同一调用内读取全部已持久切片、整理成一个发布段，替换冻结输入段并保留受理后新增的段，然后把任务标记为 `published`；该过程只推进清单 `generation`，不消耗写入修订号（`upper` 不变）。 |
+| `task_status` | 字段可选 `task`；带任务标识时可从任意新连接查询，返回 `task`、`total`、`completed`（已持久完成数）、`remaining`、`published`、`phase`（`running`/`ready`/`publishing`/`published`）、`advancing`、`generation`、`upper`。不带 `task` 时返回当前唯一未完成任务，没有则 `task=null`、`published=true`。已发布任务再推进返回 `conflict`。 |
+| `status` | 可带 `job`。响应包含 `generation`、`upper`、各层段数 `levels`、作业和磁盘计数，以及 `active_chunk_task`（当前未完成分次任务标识或 `null`）。手动作业终态包括 `published`、`noop`、`capacity`、`timeout`、`unavailable` 或 `stale`。实例故障时状态请求返回 `unavailable`。 |
 
 批次通过整体校验后才会写盘。连接在收到确认前中断时，应由应用判断写入结果。客户端不自动重发。
 
@@ -72,12 +75,25 @@ python3 -B -m metric_vector_runs serve --root "$work/data" --port 0
 
 服务最多 16 个连接和 8 个显式视图。帧含换行最多 128 KiB，帧读取限 45 秒，响应发送限 5 秒。视图租期最长 30 秒，已启动的查询持有独立引用。查询最多同时 16 个，执行限 10 秒，超时返回错误。一个发布锁串行提交，一名后台工作者，最多等待一个手动任务，手动作业保留最近 64 条。请求等待锁限 10 秒，压实期限 30 秒，存储关闭等待最多 40 秒。期限检查位于锁和工作循环边界，盘 I/O 的完成还取决于操作系统。
 
+## 分次推进的压实任务
+
+普通 `compact` 由后台工作者一次做完选定的 2 至 4 段；`task_begin`/`task_step` 则把同一次整理拆成多个维护窗口。任务在受理时冻结当前清单的全部段作为输入（段名、层和摘要记入 `task-<id>.json`），输入中的不同 ID 按升序构成固定工作计划；三个重叠批次（64+64+64 个操作）在种子 `91703` 下恰为 144 个不同 ID。每次 `task_step` 只裁决一个连续前缀切片中尚未完成的 ID，上限 `limit`（1..32768）约束的是实际裁决工作量：为决定保留哪个修订而读取的每个 ID 都计数，重复 ID 与删除标记都占一个位置。切片结果写成独立校验段 `run-<uuid>.bin`，随后任务状态以校验帧原子替换，`completed` 才前进；因此两次推进之间（包括服务被 `SIGKILL` 后重启）任务都停在最后一个持久边界，必须由客户端再次携带 `task`、`expected` 和 `limit` 请求才继续。
+
+并发上，推进受理在发布锁内完成 `expected == completed` 的比较和在途占用；两个连接用同一预期进度并发推进时只有一个生效，另一个得到 `busy` 或 `conflict`。过期（`expected` 落后或超前）与非法请求在任何写操作之前被拒绝。任务未完成期间，自动与普通手动压实的段选择都会排除该任务的冻结输入段，所以既有压实不会使已完成的切片失效；反过来，分次任务发布时只替换自己的输入段，受理之后新提交的段（例如交错期间的修订 193..195 批次）原样保留，查询时仍由跨段最高修订仲裁，发布不会覆盖并发更新或让墓碑删除的向量复活。最后一次推进把所有持久切片整理成一个新段并通过 `manifest` 原子提交：任务输入占用的当前段被替换为一个段，`upper`（写入修订号）不变。发布前后的崩溃由重启恢复归类到 `0`、`completed` 或 `144` 三个边界：清单已交换而任务记录未标记发布时，重启自动对账为 `published`，并清理已并入清单的切片产物；发布前崩溃则保留全部切片，下一次 `expected=total` 的推进只做整理与发布、不重新裁决任何 ID。
+
+任务状态、切片段、临时文件和旧视图仍引用的旧段都计入 256 MiB 受管空间与 1,024 目录项检查；推进前按切片与最终段的上限做容量预检，空间或目录项不足返回 `capacity` 且保留此前确认的进度，释放空间后用同一 `expected` 重试即可。已发布任务的状态记录保留为查询凭据，其切片产物在发布成功后删除；被替换的输入段进入退役集合，在固定视图、在途查询或普通压实工作者不再引用后由现有回收路径删除。
+
+`tools/verify_chunked.py` 是该功能的可运行演练与强杀重放：`drill` 在独立目录执行一次预热和三次正式运行，完整复现种子 `91703` 的三批次（共用一个 `random.Random(91703)`，向量按坐标顺序取 `randint(-32768,32767)`，删除不取随机数）、固定视图受理 144 ID 任务、两次上限 72 的推进、第一次推进在“已开始处理、进度未持久”处受控暂停、另一连接提交修订 193..195 的交错批次、第三条连接在解除暂停前用全零向量 `k=64` 分别核对固定视图（`upper=192`）与当前视图（`upper=195`）的邻居 ID/修订/距离/顺序，并校验三个普通批次确认与两次查询响应均先于解除暂停；报告记录每轮两次推进实际处理的 ID 数与事件顺序。`kill` 在独立目录重放同一交错，分别在第一次推进进度持久化前后与最终发布持久化前后发送 `SIGKILL`（生效后的中断都发生在客户端收到答复之前），从原目录重启后断言任务只恢复到 0、72 或 144 个 ID、修订 193..195 保留，再用恢复进度完成任务（第二次推进不重新裁决已持久 ID）、提交修订从 196 开始的普通写入、执行一次普通压实并再次重启核对最终邻居/修订，以及仅为已完成任务保留且再无引用的数据被回收。`all` 依次执行两者；最后一行输出 `kind=chunked-verification-v1` 的 JSON 报告，退出码非零表示有断言失败。测量环境沿用 cgroup 固定的 2 CPU、2048 MiB、128 PID 上限，演练同时最多使用三条客户端连接。
+
 ## 离线验证
 
 ```bash
 python3 -B -m unittest discover -v
 python3 -B tools/verify_baseline.py
+python3 -B tools/verify_chunked.py all --base /tmp/mvr-chunked
 ```
+
+`unittest discover` 除原有 oracle、并发压实、容量、损坏和 `SIGKILL` 回归外，还包含 `tests/test_chunked.py`：144 ID 种子场景的两次推进与交错更新、重开后在 72 边界续做且每个 ID 只裁决一次（计数钩子）、同预期并发推进只有一个生效、过期/非法请求不变更进度、容量拒绝保留进度、自动与手动压实跳过活动任务输入、固定视图跨发布可读且释放后回收，以及第一次推进前后两个 `SIGKILL` 边界的进程级恢复。`tools/verify_baseline.py` 在原有基线之后自动运行 `tools/verify_chunked.py all` 并把其报告纳入总报告。
 
 基线编译源码，执行独立 oracle、并发、损坏和实际 `SIGKILL` 恢复测试，再以种子 `91703` 执行一轮预热、三轮正式负载。每轮启动新服务，预置 2,048 个向量，用三个独立客户端进程完成 96 个耐久批次和 192 个查询。混合阶段的看门狗为 90 秒。报告最后一行包含 `systems-baseline-v1`、完整测试 stdout/stderr、原始样本、压实进度、规范化输入的 SHA-256 和可解压输入。吞吐量以批次每秒计，尾延迟为最近秩 p95。峰值 RSS 对正式服务 PID 一对一调用 `wait4`，取生命周期高水位最大值，Linux 以 KiB 计，Darwin 从字节换算。
 

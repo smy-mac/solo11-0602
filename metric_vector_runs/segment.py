@@ -108,7 +108,7 @@ class Segment:
                     raise Corruption('truncated segment')
                 digest.update(data)
                 remaining -= len(data)
-            if file.read(32) != digest.digest() or digest.hexdigest() != expected:
+            if file.read(32) != digest.digest() or (expected is not None and digest.hexdigest() != expected):
                 raise Corruption('segment checksum mismatch')
 
     def rows(self):

@@ -40,6 +40,12 @@ def dispatch(store, request, token):
         return {}, None
     if op == 'compact' and request.keys() == {'op'}:
         return {'job': store.compact()}, token
+    if op == 'task_begin' and request.keys() == {'op'}:
+        return store.task_begin(), token
+    if op == 'task_step' and request.keys() == {'op', 'task', 'expected', 'limit'}:
+        return store.task_step(request['task'], request['expected'], request['limit']), token
+    if op == 'task_status' and request.keys() <= {'op', 'task'}:
+        return store.task_status(request.get('task')), token
     if op == 'status' and request.keys() <= {'op', 'job'}:
         return store.status(request.get('job')), token
     raise StoreError('invalid', 'unknown operation or fields')
