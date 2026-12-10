@@ -22,6 +22,10 @@ def main():
     def barrier(operation, phase):
         if control is None:
             return
+        if operation == 'apply_if' and phase == 'block_read':
+            counter = control / 'block_reads'
+            count = int(counter.read_text()) if counter.exists() else 0
+            counter.write_text(str(count + 1))
         arm = control / f'{operation}-{phase}'
         if not arm.exists():
             return

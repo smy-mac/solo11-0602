@@ -28,6 +28,9 @@ def dispatch(store, request, token):
     op = request.get('op')
     if op == 'apply' and request.keys() == {'op', 'items'}:
         return store.apply(request['items']), token
+    if op == 'apply_if' and request.keys() == {'op', 'vector', 'k', 'neighbors', 'items'}:
+        return (store.apply_conditional(request['vector'], request['k'],
+                                        request['neighbors'], request['items']), token)
     if op == 'knn' and request.keys() == {'op', 'vector', 'k'}:
         return store.knn(request['vector'], request['k'], token), token
     if op == 'pin' and request.keys() == {'op'}:

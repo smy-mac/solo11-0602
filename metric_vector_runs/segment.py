@@ -88,6 +88,8 @@ class Segment:
                 start, count = box[:2]
                 if start != index * BLOCK_SIZE or count != min(BLOCK_SIZE, live - start):
                     raise Corruption('invalid block extent')
+                self.live = live
+                self._positions = None
                 vectors = self.read_block(file, box)
                 if any(row[0] != ids[start + i] for i, row in enumerate(vectors)):
                     raise Corruption('vector and directory disagree')
@@ -134,6 +136,16 @@ class Segment:
         if len(data) != count * VECTOR.size or hashlib.sha256(data).digest() != box[-1]:
             raise Corruption('block checksum mismatch')
         return tuple(VECTOR.iter_unpack(data))
+
+    def position_records(self):
+        """Live (position, id, revision) rows derived from the in-memory directory only."""
+        if self._positions is None:
+            records = [None] * self.live
+            for object_id, revision, pos in ENTRY.iter_unpack(self.directory):
+                if pos != TOMBSTONE:
+                    records[pos] = (pos, object_id, revision)
+            self._positions = tuple(records)
+        return self._positions
 
     def read_vector(self, file, position):
         if position == TOMBSTONE:

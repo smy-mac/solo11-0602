@@ -39,12 +39,15 @@ python3 -B -m metric_vector_runs serve --root "$work/data" --port 0
 | 操作 | 请求字段和响应 |
 | --- | --- |
 | `apply` | `items` 包含 1 至 64 个 `put` 或 `delete`。每项按输入顺序取得修订号，返回包含端点的 `first_revision`、`last_revision`。同一 ID 的最后一项生效。删除未知 ID 会登记墓碑。 |
+| `apply_if` | 有条件批量写入。字段为 `vector`、`k`、`neighbors` 和 `items`；`items` 规则与 `apply` 相同。`neighbors` 按原 `knn` 顺序逐项给出 `id`、`revision`、`distance`，可为空或少于 `k` 项。条件以本批修改生效前的当前已提交内容为准：服务重跑同一查询并逐项核对 ID、修订号和整数平方距离（距离相同再按 ID 升序）。条件成立时返回与 `apply` 相同的修订区间；不成立返回 `conflict`，不消耗修订也不留下任何修改。非法请求返回 `invalid`，同样没有副作用。 |
 | `pin` / `release` | 每连接可固定一个视图。`pin` 返回 `generation` 和 `upper`。显式视图过期后查询返回 `expired`，可先执行 `release` 再固定新视图。 |
 | `knn` | 字段为 `vector` 和 `k`，`1 <= k <= 64`。返回 `generation`、`upper`、`neighbors` 及 `visited_blocks`、`skipped_blocks`、`distance_calculations`。邻居包含 `id`、`revision`、`distance`。 |
 | `compact` | 返回作业编号 `job`。同一工作者处理自动和手动整理。 |
 | `status` | 可带 `job`。响应包含 `generation`、`upper`、各层段数 `levels`、作业和磁盘计数。手动作业终态包括 `published`、`noop`、`capacity`、`timeout`、`unavailable` 或 `stale`。实例故障时状态请求返回 `unavailable`。 |
 
 批次通过整体校验后才会写盘。连接在收到确认前中断时，应由应用判断写入结果。客户端不自动重发。
+
+`apply_if` 的条件判定分两阶段。第一阶段在当前已提交视图上执行一次真实 kNN，期间允许其他连接继续提交；判定所需的向量载荷按块读取，块读取通过测试钩子可受控暂停。第二阶段在发布锁内只依据清单与段目录元数据复核：修订号不可变，判定期间读到的修订即使经压实重写仍描述同一向量，因此段合并、代际推进本身不会造成冲突；只有携带未访问修订、且包围盒下界可能进入预期结果的存活胜出者才会令条件失效。复核不额外读取持久载荷。若请求执行期间条件确实失效过，服务可以保守返回 `conflict`；条件在整个请求期间始终成立时不得仅因压实或代际变化而失败。冲突与非法请求都不消耗修订号。嵌入式 API 为 `store.apply_conditional(vector, k, neighbors, items)`。
 
 嵌入式 API 使用 `from metric_vector_runs import Store`。`with Store(path) as store` 管理目录锁和工作线程。直接调用 `apply(items)`、`knn(vector, k)`、`compact()`、`status(job=None)`。`pin()` 返回 `(token, info)`，使用 `knn(vector, k, token)` 固定读视图，用 `release(token)` 释放。请求错误为 `StoreError`，其 `code` 对应协议错误码。恢复检测到损坏时抛出 `Corruption`。
 
@@ -77,7 +80,10 @@ python3 -B -m metric_vector_runs serve --root "$work/data" --port 0
 ```bash
 python3 -B -m unittest discover -v
 python3 -B tools/verify_baseline.py
+python3 -B tools/verify_conditional.py
 ```
+
+`verify_conditional.py` 在独立目录执行一次预热和三次正式去重演练。每轮预置按 ID 递增的 2,048 个向量（ID 0 全零、ID 1 全一，其余取自单个 `random.Random(91703)` 的 `randint(1000, 2000)`），最多同时使用三条客户端连接。条件请求在首次载荷块读取后受控暂停，暂停期间另一连接提交四批普通更新并完成一次手动压实发布，第三条连接用固定视图读到原结果；恢复后条件请求成功，当前查询返回 ID 2048、ID 1，旧视图仍返回 ID 0、ID 1。报告校验条件请求的持久载荷块读取不超过同输入冻结起点普通查询的实测值（每次查询一块），并覆盖邻近向量移入、同坐标重写、暂时失效以及在段落盘前后分别 SIGKILL 的恢复场景。运行环境固定为 2 CPU、2048 MiB 内存和最多 128 PID。
 
 基线编译源码，执行独立 oracle、并发、损坏和实际 `SIGKILL` 恢复测试，再以种子 `91703` 执行一轮预热、三轮正式负载。每轮启动新服务，预置 2,048 个向量，用三个独立客户端进程完成 96 个耐久批次和 192 个查询。混合阶段的看门狗为 90 秒。报告最后一行包含 `systems-baseline-v1`、完整测试 stdout/stderr、原始样本、压实进度、规范化输入的 SHA-256 和可解压输入。吞吐量以批次每秒计，尾延迟为最近秩 p95。峰值 RSS 对正式服务 PID 一对一调用 `wait4`，取生命周期高水位最大值，Linux 以 KiB 计，Darwin 从字节换算。
 

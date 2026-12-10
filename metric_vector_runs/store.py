@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from .segment import Corruption, MAX_IDS, MAX_SIZE, Segment, write_segment
+from .segment import BLOCK_SIZE, Corruption, MAX_IDS, MAX_SIZE, Segment, write_segment
 
 QUOTA = 256 * 1024**2
 ROOT_SIZE = 65536
@@ -58,6 +58,28 @@ def batch(items):
         else:
             raise StoreError('invalid', 'invalid batch operation')
     return result
+
+
+def expected_neighbors(items, k):
+    if not isinstance(items, list) or not 0 <= len(items) <= k:
+        raise StoreError('invalid', 'expected between 0 and k neighbors')
+    result = []
+    previous = None
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict) or item.keys() != {'id', 'revision', 'distance'}:
+            raise StoreError('invalid', 'invalid expected neighbor')
+        object_id, revision, distance = item['id'], item['revision'], item['distance']
+        if not integer(object_id, 0, 2**31 - 1) or not integer(revision, 1, UINT64) \
+                or not integer(distance, 0, UINT64) or object_id in seen:
+            raise StoreError('invalid', 'invalid expected neighbor')
+        ordering = (-distance, -object_id)
+        if previous is not None and ordering >= previous:
+            raise StoreError('invalid', 'neighbors must follow kNN distance then ID order')
+        previous = ordering
+        seen.add(object_id)
+        result.append((object_id, revision, distance))
+    return tuple(result)
 
 
 def canonical(obj):
@@ -228,27 +250,128 @@ class Store:
         operations = batch(items)
         with self._request_lock():
             self._check()
-            ids = {key for key, _ in operations} - self.ids
-            if len(self.ids) + len(ids) > MAX_IDS or self.current.upper + len(operations) > UINT64:
-                raise StoreError('capacity', 'registered ID or revision limit')
-            if (len(self.current.segments) >= MAX_SEGMENTS
-                    or len(self.retired) + len(self.current.segments) >= 1020 or
-                    self.disk + self.reserved + 2 * (MAX_SIZE + ROOT_SIZE) > QUOTA):
-                raise StoreError('capacity', 'segment or disk quota; release views or compact')
-            first = self.current.upper + 1
-            upper = first + len(operations) - 1
-            winners = {key: (revision, value) for revision, (key, value) in enumerate(operations, first)}
-            # The writer owns the publication lock, so its reservation cannot be reused.
-            try:
-                segment = self._build(((key, *winners[key]) for key in sorted(winners)), 0, upper)
-                self.hook('apply', 'segment_durable')
-                self.disk += segment.size
-                self._publish(self.current.segments + (segment,), upper, 'apply')
-                self.ids.update(ids)
-            except (OSError, Corruption) as exc:
+            return self._commit(operations, 'apply')
+
+    def _commit(self, operations, operation):
+        ids = {key for key, _ in operations} - self.ids
+        if len(self.ids) + len(ids) > MAX_IDS or self.current.upper + len(operations) > UINT64:
+            raise StoreError('capacity', 'registered ID or revision limit')
+        if (len(self.current.segments) >= MAX_SEGMENTS
+                or len(self.retired) + len(self.current.segments) >= 1020 or
+                self.disk + self.reserved + 2 * (MAX_SIZE + ROOT_SIZE) > QUOTA):
+            raise StoreError('capacity', 'segment or disk quota; release views or compact')
+        first = self.current.upper + 1
+        upper = first + len(operations) - 1
+        winners = {key: (revision, value) for revision, (key, value) in enumerate(operations, first)}
+        # The writer owns the publication lock, so its reservation cannot be reused.
+        try:
+            segment = self._build(((key, *winners[key]) for key in sorted(winners)), 0, upper)
+            self.hook(operation, 'segment_durable')
+            self.disk += segment.size
+            self._publish(self.current.segments + (segment,), upper, operation)
+            self.ids.update(ids)
+        except (OSError, Corruption) as exc:
+            self.failed = True
+            raise StoreError('unavailable', str(exc)) from exc
+        return dict(first_revision=first, last_revision=upper)
+
+    def apply_conditional(self, query, k, neighbors, items):
+        query = vector(query)
+        if not integer(k, 1, 64):
+            raise StoreError('invalid', 'k must be an integer between 1 and 64')
+        expected = expected_neighbors(neighbors, k)
+        operations = batch(items)
+        deadline = time.monotonic() + QUERY_TIMEOUT
+        scanned_revisions = set()
+        block_reads = 0
+
+        def observer(segment, block_index, _rows):
+            nonlocal block_reads
+            block_reads += 1
+            # Capture every live revision housed in this block from directory
+            # metadata; payload contents themselves never need re-reading.
+            scanned_revisions.update(row[2] for row in segment.position_records()
+                                     if row is not None
+                                     and row[0] // BLOCK_SIZE == block_index)
+            self.hook('apply_if', 'block_read')
+            if block_reads == 1:
+                self.hook('apply_if', 'first_block_read')
+
+        with self._request_lock(deadline):
+            self._check()
+            self._expire()
+            if sum(self.readers.values()) >= 16:
+                raise StoreError('busy', 'query concurrency limit')
+            view = self.current
+            self.readers[view] = self.readers.get(view, 0) + 1
+        try:
+            result = self._search(view, query, k, deadline, observer=observer)
+            actual = tuple((row['id'], row['revision'], row['distance'])
+                           for row in result['neighbors'])
+            if actual != expected:
+                raise StoreError('conflict', 'neighbors no longer match the pinned expectation')
+            with self._request_lock(deadline):
+                self._check()
+                if time.monotonic() >= deadline:
+                    raise StoreError('timeout', 'conditional request deadline exceeded')
+                self._recheck_condition(view, query, k, expected, scanned_revisions)
+                return self._commit(operations, 'apply_if')
+        except (OSError, Corruption) as exc:
+            with self.condition:
                 self.failed = True
-                raise StoreError('unavailable', str(exc)) from exc
-            return dict(first_revision=first, last_revision=upper)
+            raise StoreError('unavailable', str(exc)) from exc
+        finally:
+            with self.condition:
+                self.readers[view] -= 1
+                if not self.readers[view]:
+                    del self.readers[view]
+                self._collect()
+                self.condition.notify_all()
+
+    def _recheck_condition(self, view, query, k, expected, scanned_revisions):
+        """Metadata-only re-evaluation against the current committed manifest.
+
+        Revisions are immutable: a revision whose payload block was visited during
+        the deciding search still describes exactly the same vectors even after a
+        compaction rewrote its segment, so segment merges and generation advances
+        cannot by themselves invalidate the condition. A live winner carrying an
+        unvisited revision is always suspicious; when the result was shorter than k
+        any such winner can enter, otherwise only blocks whose bounding-box lower
+        bound could beat the worst expected neighbor need to reject the request.
+        """
+        def lower(box):
+            return sum(max(a - x, x - b, 0)**2 for x, a, b in zip(query, box[2:18], box[18:34]))
+
+        view_revisions = set()
+        for segment in view.segments:
+            for _, revision, _ in segment.rows():
+                view_revisions.add(revision)
+        current_winners = {}
+        for segment in self.current.segments:
+            for object_id, revision, pos in segment.rows():
+                if pos != 0xffffffff and (object_id not in current_winners
+                                          or revision > current_winners[object_id]):
+                    current_winners[object_id] = revision
+        expected_ids = {object_id for object_id, _, _ in expected}
+        full = len(expected) == k
+        worst = expected[-1][2] if expected else None
+        for object_id, revision in current_winners.items():
+            if revision in scanned_revisions or revision in view_revisions:
+                continue
+            if object_id in expected_ids:
+                raise StoreError('conflict', 'expected neighbor was rewritten')
+            # A result shorter than k admits every live vector, so any unvisited
+            # winner can change it; the bounding-box shortcut only applies to full
+            # results, where a block unable to reach the worst entry is irrelevant.
+            if not full:
+                raise StoreError('conflict', 'unvisited vector can enter the result')
+            for segment in self.current.segments:
+                found = segment.lookup(object_id)
+                if found[0] != revision or found[1] == 0xffffffff:
+                    continue
+                block_index = found[1] // BLOCK_SIZE
+                if lower(segment.blocks[block_index]) <= worst:
+                    raise StoreError('conflict', 'a closer vector may have appeared')
 
     def _expire(self):
         now = time.monotonic()
@@ -275,7 +398,7 @@ class Store:
     def _view_info(view):
         return dict(generation=view.generation, upper=view.upper)
 
-    def knn(self, query, k, token=None):
+    def knn(self, query, k, token=None, *, observer=None):
         query = vector(query)
         if not integer(k, 1, 64):
             raise StoreError('invalid', 'k must be an integer between 1 and 64')
@@ -290,7 +413,7 @@ class Store:
             view = self.current if token is None else self.views[token][0]
             self.readers[view] = self.readers.get(view, 0) + 1
         try:
-            result = self._search(view, query, k, deadline)
+            result = self._search(view, query, k, deadline, observer=observer)
             with self._request_lock(deadline):
                 self._check()
                 if time.monotonic() >= deadline:
@@ -308,7 +431,7 @@ class Store:
                 self._collect()
                 self.condition.notify_all()
 
-    def _search(self, view, query, k, deadline):
+    def _search(self, view, query, k, deadline, *, observer=None):
         def lower(box):
             return sum(max(a - x, x - b, 0)**2 for x, a, b in zip(query, box[2:18], box[18:34]))
 
@@ -332,7 +455,11 @@ class Store:
                 if index not in files:
                     files[index] = stack.enter_context(segment.path.open('rb'))
                 visited += 1
-                for key, *coords in segment.read_block(files[index], segment.blocks[block_index]):
+                box = segment.blocks[block_index]
+                rows = segment.read_block(files[index], box)
+                if observer is not None:
+                    observer(segment, block_index, rows)
+                for key, *coords in rows:
                     revision, _ = segment.lookup(key)
                     if any(other.lookup(key)[0] > revision for other in view.segments if other is not segment):
                         continue
